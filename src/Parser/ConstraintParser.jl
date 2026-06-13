@@ -18,7 +18,7 @@ Grammar:
 """Parse a constraints expression."""
 function parse_constraints_exp!(ps::ParseState)
     # Handle 'all' constraints: all InstanceName TypesideName
-    if lookahead(ps, "all") && !_is_followed_by_eq_constraints(ps, "all")
+    if lookahead(ps, "all") && !is_followed_by_eq(ps, "all")
         expect!(ps, "all")
         _inst_name = read_identifier!(ps)
         _ts_name = read_identifier!(ps)
@@ -32,7 +32,7 @@ function parse_constraints_exp!(ps::ParseState)
     end
 
     # Handle sigma/delta constraints: sigma mapping constraints
-    if lookahead(ps, "sigma") && !_is_followed_by_eq_constraints(ps, "sigma")
+    if lookahead(ps, "sigma") && !is_followed_by_eq(ps, "sigma")
         expect!(ps, "sigma")
         mapping_ref = parse_mapping_exp!(ps)
         constraints_name = read_identifier!(ps)
@@ -46,7 +46,7 @@ function parse_constraints_exp!(ps::ParseState)
     end
 
     # empty : schema
-    if lookahead(ps, "empty") && !_is_followed_by_eq_constraints(ps, "empty")
+    if lookahead(ps, "empty") && !is_followed_by_eq(ps, "empty")
         expect!(ps, "empty")
         expect!(ps, ":")
         sch_ref = parse_schema_exp!(ps)
@@ -54,7 +54,7 @@ function parse_constraints_exp!(ps::ParseState)
     end
 
     # include schema old new [{ options }]
-    if lookahead(ps, "include") && !_is_followed_by_eq_constraints(ps, "include")
+    if lookahead(ps, "include") && !is_followed_by_eq(ps, "include")
         expect!(ps, "include")
         sch_ref = parse_schema_exp!(ps)
         old_name = read_string!(ps)
@@ -70,7 +70,7 @@ function parse_constraints_exp!(ps::ParseState)
     end
 
     # fromSchema schema → constraints derived from schema
-    if lookahead(ps, "fromSchema") && !_is_followed_by_eq_constraints(ps, "fromSchema")
+    if lookahead(ps, "fromSchema") && !is_followed_by_eq(ps, "fromSchema")
         expect!(ps, "fromSchema")
         sch_ref = parse_schema_exp!(ps)
         return ConstraintsFromSchema(sch_ref)
@@ -98,21 +98,6 @@ end
 function parse_constraints_exp_ref!(ps::ParseState)
     name = read_identifier!(ps)
     name  # Return as a string reference to be resolved later
-end
-
-"""Check if a word is followed by '=' (variable assignment, not keyword)."""
-function _is_followed_by_eq_constraints(ps::ParseState, word::String)::Bool
-    saved = save_pos(ps)
-    try
-        expect!(ps, word)
-        skip_ws!(ps)
-        result = !at_end(ps) && peek_char(ps) == '='
-        restore_pos!(ps, saved)
-        return result
-    catch
-        restore_pos!(ps, saved)
-        return false
-    end
 end
 
 """Parse constraint variable bindings: x:E1 y z:E2 ...
@@ -174,7 +159,7 @@ function _parse_egd!(ps::ParseState)
     exists_vars = Tuple{String, String}[]
     is_unique = false
     if try_expect!(ps, "exists")
-        # Optional 'unique' modifier (semantically = exists + all equalities must hold)
+        # 'unique' modifier: duplicate witnesses are merged by the chase
         is_unique = try_expect!(ps, "unique")
 
         exists_vars = _parse_constraint_vars!(ps)

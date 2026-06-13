@@ -35,6 +35,10 @@ function Base.:(==)(a::CQLSchema, b::CQLSchema)
     a.atts == b.atts && a.path_eqs == b.path_eqs && a.obs_eqs == b.obs_eqs
 end
 
+Base.hash(sch::CQLSchema, h::UInt) =
+    hash(sch.obs_eqs, hash(sch.path_eqs, hash(sch.atts,
+        hash(sch.fks, hash(sch.ens, hash(sch.typeside, h))))))
+
 function Base.show(io::IO, sch::CQLSchema)
     println(io, "schema {")
     println(io, "  entities")
@@ -480,6 +484,8 @@ function _infer_eq_entity_ext(var, fks, atts, fk_by_name, att_by_name, lhs, rhs)
     types_r = _entity_types_of_ext(var, fks, atts, fk_by_name, att_by_name, rhs)
     all_types = unique(vcat(types_l, types_r))
     isempty(all_types) && throw(CQLException("Untypeable variable: $var"))
+    length(all_types) > 1 && throw(CQLException(
+        "Ambiguous or conflicting entity for variable $var: $(join(sort(all_types), ", "))"))
     all_types[1]
 end
 
@@ -596,16 +602,21 @@ function _proc_path(ens::Vector{Symbol}, fk_names::Vector{Symbol}, path::Vector{
 end
 
 """Resolve a name by suffix matching against a list of qualified names.
-Also handles Schema_FK → Schema_Entity_FK pattern used in colimit path equations."""
+Also handles the Schema_FK -> Schema_Entity_FK pattern used in colimit path
+equations. Ambiguous matches throw instead of silently picking the first."""
 function _resolve_name_suffix(name::Symbol, qualified::Vector{Symbol})::Union{Symbol, Nothing}
     name_str = string(name)
-    suffix = "_" * name_str
-    for qn in qualified
-        if endswith(string(qn), suffix)
-            return qn
-        end
-    end
-    # Try Schema_FK pattern: match qualified names of form Schema_Entity_FK
+    # Entity-qualified names built with the __ separator match exactly
+    matches = [qn for qn in qualified if endswith(string(qn), "__" * name_str)]
+    length(matches) == 1 && return matches[1]
+    length(matches) > 1 && throw(CQLException(
+        "Ambiguous name $name: matches $(join(sort(matches), ", ")); use a qualified name"))
+    # Colimit-prefixed names use single underscores (Schema_Entity_FK)
+    matches = [qn for qn in qualified if endswith(string(qn), "_" * name_str)]
+    length(matches) == 1 && return matches[1]
+    length(matches) > 1 && throw(CQLException(
+        "Ambiguous name $name: matches $(join(sort(matches), ", ")); use a qualified name"))
+    # Schema_FK pattern: match qualified names of form Schema_Entity_FK
     # where input is Schema_FK (missing the Entity segment)
     idx = findfirst('_', name_str)
     if idx !== nothing
@@ -630,11 +641,10 @@ function _find_path_entity(ens, fks, path)
         if haskey(fks, sym)
             return fks[sym][1]
         end
-        # Try suffix matching
-        for (fk, (src, _)) in fks
-            if endswith(string(fk), "_" * string(sym))
-                return src
-            end
+        # Try suffix matching against colimit-qualified names (`__` separator)
+        resolved = _resolve_name_suffix(sym, collect(keys(fks)))
+        if resolved !== nothing
+            return fks[resolved][1]
         end
     end
     throw(CQLException("Path equation cannot be typed"))
@@ -661,6 +671,8 @@ function _infer_eq_entity(var, fks, atts, lhs, rhs)
     types_r = _entity_types_of(var, fks, atts, rhs)
     all_types = unique(vcat(types_l, types_r))
     isempty(all_types) && throw(CQLException("Untypeable variable: $var"))
+    length(all_types) > 1 && throw(CQLException(
+        "Ambiguous or conflicting entity for variable $var: $(join(sort(all_types), ", "))"))
     all_types[1]
 end
 

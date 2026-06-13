@@ -445,6 +445,91 @@ function is_decreasing(eqs::Vector{Equation})::Bool
     all(_is_eq_decreasing, eqs)
 end
 
+"""Collect all function/fk/att symbols occurring in a term into `out`."""
+function _collect_symbols!(t::CQLTerm, out::Set{Symbol})
+    if t isa CQLFk
+        push!(out, t.fk)
+        _collect_symbols!(t.arg, out)
+    elseif t isa CQLAtt
+        push!(out, t.att)
+        _collect_symbols!(t.arg, out)
+    elseif t isa CQLSym
+        push!(out, t.sym)
+        for a in t.args
+            _collect_symbols!(a, out)
+        end
+    end
+    nothing
+end
+
+"""Global termination check for equal-size rules.
+
+The per-rule check (`_is_eq_safe_equal_size`) only ensures the LHS root does
+not reappear in the same rule's RHS; a *system* like {f(x)→g(x), g(x)→f(x)}
+passes per-rule but loops forever. Soundness criterion: build a directed graph
+with an edge from each equal-size rule's LHS root symbol to every symbol
+occurring in its RHS, and require acyclicity. A topological order then gives a
+precedence under which each equal-size step strictly decreases the multiset of
+symbols (the LHS root is removed, only strictly smaller symbols are added),
+while size-decreasing rules strictly decrease term size, so the combined
+lexicographic measure (size, symbol multiset) proves termination."""
+function _equal_size_rules_acyclic(eqs::Vector{Equation})::Bool
+    edges = Dict{Symbol, Set{Symbol}}()
+    for eq in eqs
+        term_size(eq.lhs) == term_size(eq.rhs) || continue
+        root = _root_symbol(eq.lhs)
+        root === nothing && return false
+        tgts = get!(() -> Set{Symbol}(), edges, root)
+        _collect_symbols!(eq.rhs, tgts)
+    end
+    # DFS cycle detection: 1 = in progress, 2 = done
+    color = Dict{Symbol, Int}()
+    function dfs(u::Symbol)::Bool  # true ⇔ no cycle reachable from u
+        c = get(color, u, 0)
+        c == 1 && return false
+        c == 2 && return true
+        color[u] = 1
+        for v in get(edges, u, Set{Symbol}())
+            dfs(v) || return false
+        end
+        color[u] = 2
+        true
+    end
+    all(dfs(u) for u in keys(edges))
+end
+
+"""Check that a pattern is left-linear (no repeated variables)."""
+function _is_left_linear(t::CQLTerm)::Bool
+    vs = term_vars(t)
+    length(vs) == length(unique(vs))
+end
+
+"""Check that the oriented rules form a weakly orthogonal rewrite system:
+every LHS is left-linear and there are no non-trivial critical pairs.
+Weak orthogonality guarantees confluence, which is what makes
+"normal forms differ ⇒ not equal" sound. Throws CQLException on failure so
+the AUTO prover selector can fall back to KB completion."""
+function _check_orthogonality(rules::Vector{RewriteRule})
+    for r in rules
+        if !_is_left_linear(r.lhs)
+            throw(CQLException(
+                "Rewriting Error: rule LHS is not left-linear: $(r.lhs) -> $(r.rhs)"))
+        end
+    end
+    # critical_pairs (from the KB completion prover, same module) already
+    # discards trivial pairs, so any returned pair is a genuine overlap.
+    for r1 in rules, r2 in rules
+        cps = critical_pairs(r1, r2)
+        if !isempty(cps)
+            (s, t) = cps[1]
+            throw(CQLException(
+                "Rewriting Error: rules overlap (non-trivial critical pair $s = $t); " *
+                "the system may not be confluent"))
+        end
+    end
+    nothing
+end
+
 """Create an orthogonal rewriting prover."""
 function orthogonal_prover(col::Collage, opts)
     allow_nonterm = get_bool(opts, PROGRAM_ALLOW_NONTERMINATION_UNSAFE)
@@ -474,9 +559,23 @@ function orthogonal_prover(col::Collage, opts)
         throw(CQLException("Rewriting Error: contains uninhabited sorts"))
     end
 
+    # Equal-size rules must terminate as a system, not just rule-by-rule
+    # (e.g. {f(x)->g(x), g(x)->f(x)} passes the per-rule check but loops)
+    if !allow_nonterm && !_equal_size_rules_acyclic(eqs)
+        throw(CQLException(
+            "Rewriting Error: equal-size rules form a symbol cycle (may not terminate)"))
+    end
+
     # Convert equations to rewrite rules (lhs -> rhs) with head-symbol index
     rules = RewriteRule[RewriteRule(eq.lhs, eq.rhs) for eq in eqs]
     rule_idx = RuleIndex(rules)
+
+    # Confluence precondition: without (weak) orthogonality, "normal forms
+    # differ" does not imply "not equal", so reject overlapping systems unless
+    # the user explicitly opted in
+    if !allow_noncon
+        _check_orthogonality(rules)
+    end
 
     function prover(ctx::Ctx, eq::Equation)::Bool
         l = replace_repeatedly(replacements, eq.lhs)

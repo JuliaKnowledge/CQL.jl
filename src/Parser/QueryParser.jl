@@ -24,7 +24,7 @@ function parse_query_exp!(ps::ParseState)::QueryExp
     end
 
     # simple query shorthand: simple : srcSchema [-> tgtSchema] { ... }
-    if lookahead(ps, "simple") && !_is_followed_by_eq_query(ps, "simple")
+    if lookahead(ps, "simple") && !is_followed_by_eq(ps, "simple")
         expect!(ps, "simple")
         expect!(ps, ":")
         src_ref = parse_schema_exp!(ps)
@@ -47,23 +47,23 @@ function parse_query_exp!(ps::ParseState)::QueryExp
     end
 
     # toQuery mapping [{ options }] → convert mapping to query
-    if lookahead(ps, "toQuery") && !_is_followed_by_eq_query(ps, "toQuery")
+    if lookahead(ps, "toQuery") && !is_followed_by_eq(ps, "toQuery")
         expect!(ps, "toQuery")
         m = parse_mapping_exp!(ps)
-        _parse_optional_options_block!(ps)  # consume optional { options ... }
-        return QueryToQuery(m)
+        opts = _parse_optional_options_block!(ps)
+        return QueryToQuery(m, opts)
     end
 
     # toCoQuery mapping [{ options }] → convert mapping to co-query
-    if lookahead(ps, "toCoQuery") && !_is_followed_by_eq_query(ps, "toCoQuery")
+    if lookahead(ps, "toCoQuery") && !is_followed_by_eq(ps, "toCoQuery")
         expect!(ps, "toCoQuery")
         m = parse_mapping_exp!(ps)
-        _parse_optional_options_block!(ps)  # consume optional { options ... }
-        return QueryToCoQuery(m)
+        opts = _parse_optional_options_block!(ps)
+        return QueryToCoQuery(m, opts)
     end
 
     # front constraints index → query
-    if lookahead(ps, "front") && !_is_followed_by_eq_query(ps, "front")
+    if lookahead(ps, "front") && !is_followed_by_eq(ps, "front")
         expect!(ps, "front")
         cname = read_identifier!(ps)
         idx = read_int!(ps)
@@ -71,7 +71,7 @@ function parse_query_exp!(ps::ParseState)::QueryExp
     end
 
     # back constraints index → query
-    if lookahead(ps, "back") && !_is_followed_by_eq_query(ps, "back")
+    if lookahead(ps, "back") && !is_followed_by_eq(ps, "back")
         expect!(ps, "back")
         cname = read_identifier!(ps)
         idx = read_int!(ps)
@@ -79,7 +79,7 @@ function parse_query_exp!(ps::ParseState)::QueryExp
     end
 
     # rext q1 q2 → right extension query
-    if lookahead(ps, "rext") && !_is_followed_by_eq_query(ps, "rext")
+    if lookahead(ps, "rext") && !is_followed_by_eq(ps, "rext")
         expect!(ps, "rext")
         q1 = parse_query_exp!(ps)
         q2 = parse_query_exp!(ps)
@@ -87,21 +87,21 @@ function parse_query_exp!(ps::ParseState)::QueryExp
     end
 
     # spanify schema → query
-    if lookahead(ps, "spanify") && !_is_followed_by_eq_query(ps, "spanify")
+    if lookahead(ps, "spanify") && !is_followed_by_eq(ps, "spanify")
         expect!(ps, "spanify")
         sch = parse_schema_exp!(ps)
         return QuerySpanify(sch)
     end
 
     # spanify_mapping mapping → query
-    if lookahead(ps, "spanify_mapping") && !_is_followed_by_eq_query(ps, "spanify_mapping")
+    if lookahead(ps, "spanify_mapping") && !is_followed_by_eq(ps, "spanify_mapping")
         expect!(ps, "spanify_mapping")
         m = parse_mapping_exp!(ps)
         return QuerySpanifyMapping(m)
     end
 
     # chase constraints query
-    if lookahead(ps, "chase") && !_is_followed_by_eq_query(ps, "chase")
+    if lookahead(ps, "chase") && !is_followed_by_eq(ps, "chase")
         expect!(ps, "chase")
         cname = read_identifier!(ps)
         q = parse_query_exp!(ps)
@@ -109,7 +109,7 @@ function parse_query_exp!(ps::ParseState)::QueryExp
     end
 
     # reformulate constraints query schema N
-    if lookahead(ps, "reformulate") && !_is_followed_by_eq_query(ps, "reformulate")
+    if lookahead(ps, "reformulate") && !is_followed_by_eq(ps, "reformulate")
         expect!(ps, "reformulate")
         cname = read_identifier!(ps)
         q = parse_query_exp!(ps)
@@ -119,7 +119,7 @@ function parse_query_exp!(ps::ParseState)::QueryExp
     end
 
     # include src_schema tgt_schema → inclusion query
-    if lookahead(ps, "include") && !_is_followed_by_eq_query(ps, "include")
+    if lookahead(ps, "include") && !is_followed_by_eq(ps, "include")
         expect!(ps, "include")
         src = parse_schema_exp!(ps)
         tgt = parse_schema_exp!(ps)
@@ -127,7 +127,7 @@ function parse_query_exp!(ps::ParseState)::QueryExp
     end
 
     # fromCoSpan mapping1 mapping2 → query from co-span
-    if lookahead(ps, "fromCoSpan") && !_is_followed_by_eq_query(ps, "fromCoSpan")
+    if lookahead(ps, "fromCoSpan") && !is_followed_by_eq(ps, "fromCoSpan")
         expect!(ps, "fromCoSpan")
         m1 = parse_mapping_exp!(ps)
         m2 = parse_mapping_exp!(ps)
@@ -135,7 +135,7 @@ function parse_query_exp!(ps::ParseState)::QueryExp
     end
 
     # fromConstraints index constraints → query
-    if lookahead(ps, "fromConstraints") && !_is_followed_by_eq_query(ps, "fromConstraints")
+    if lookahead(ps, "fromConstraints") && !is_followed_by_eq(ps, "fromConstraints")
         expect!(ps, "fromConstraints")
         idx = read_int!(ps)
         cname = read_identifier!(ps)
@@ -202,21 +202,6 @@ function _parse_query_comp!(ps::ParseState)::QueryComp
     QueryComp(f, g)
 end
 
-"""Check if a word is followed by '=' (variable assignment, not keyword)."""
-function _is_followed_by_eq_query(ps::ParseState, word::String)::Bool
-    saved = save_pos(ps)
-    try
-        expect!(ps, word)
-        skip_ws!(ps)
-        result = !at_end(ps) && peek_char(ps) == '='
-        restore_pos!(ps, saved)
-        return result
-    catch
-        restore_pos!(ps, saved)
-        return false
-    end
-end
-
 """Parse a simple query body — either entity blocks or flat from/where/attributes."""
 function _parse_simple_query_body!(ps::ParseState, src_ref, dst_ref)::QueryExpRaw
     ens = Tuple{String, Tuple{
@@ -230,6 +215,11 @@ function _parse_simple_query_body!(ps::ParseState, src_ref, dst_ref)::QueryExpRa
     if lookahead(ps, "from") || lookahead(ps, "where") || lookahead(ps, "attributes")
         # Flat form: single implicit entity
         en_block = _parse_query_entity_body!(ps)
+        # The flat form auto-generates its target schema from the explicit
+        # attribute list, so the '*' wildcard has nothing to expand against.
+        if any(name == "*" && term.head == "__star__" for (name, term) in en_block[3])
+            throw(CQLException("'attributes *' is not supported in simple queries"))
+        end
         push!(ens, ("__simple__", en_block))
     else
         # Entity block form
@@ -274,6 +264,7 @@ function _parse_query_entity_body!(ps::ParseState)
         skip_ws!(ps)
         if !at_end(ps) && peek_char(ps) == '*'
             advance!(ps)  # consume '*'
+            push!(att_mappings, ("*", RawTerm("__star__", RawTerm[])))
         end
         while true
             r = try_parse(ps, function(ps4)
@@ -282,6 +273,7 @@ function _parse_query_entity_body!(ps::ParseState)
             r === nothing && break
             push!(att_mappings, r)
         end
+        _check_query_att_mappings(att_mappings)
     end
 
     fk_mappings = Tuple{String,Vector{Tuple{String,RawTerm}}}[]
@@ -362,12 +354,14 @@ function _parse_query_raw!(ps::ParseState)::QueryExpRaw
                     skip_ws!(ps3)
                     if !at_end(ps3) && peek_char(ps3) == '*'
                         advance!(ps3)
+                        push!(att_mappings, ("*", RawTerm("__star__", RawTerm[])))
                     end
                     while true
                         r = try_parse(ps3, _parse_query_att_mapping!)
                         r === nothing && break
                         push!(att_mappings, r)
                     end
+                    _check_query_att_mappings(att_mappings)
                 end
 
                 # foreign_keys inside entity block
@@ -411,6 +405,26 @@ function _parse_query_raw!(ps::ParseState)::QueryExpRaw
             imports,
         )
     end)
+end
+
+"""Reject attribute mappings that parsed to unsupported-construct markers.
+
+`_parse_query_att_mapping!` runs inside `try_parse` (whose backtracking
+swallows CQLException), so unsupported constructs are returned as marker
+RawTerms and rejected here, outside the backtracking scope."""
+function _check_query_att_mappings(att_mappings::Vector{Tuple{String,RawTerm}})
+    for (name, term) in att_mappings
+        if term.head == "__subquery_no_agg__"
+            throw(CQLException(
+                "Sub-query attribute '$name -> from ... return ...' requires an " *
+                "'aggregate <zero> lambda <v1> <v2> . <body>' clause; " *
+                "bare sub-query attributes are not supported"))
+        elseif term.head == "__agg_missing_lambda__"
+            throw(CQLException(
+                "Aggregate clause for attribute '$name' requires " *
+                "'lambda <v1> <v2> . <body>'"))
+        end
+    end
 end
 
 """Parse a query attribute mapping: name -> term  OR  name -> from ... where ... return ... [aggregate ...]"""
@@ -466,8 +480,16 @@ function _parse_query_att_mapping!(ps::ParseState)::Tuple{String,RawTerm}
                 ])
                 return (name, agg_term)
             end
+            # 'aggregate <zero>' without 'lambda' would silently drop the
+            # aggregation; return a marker that is rejected after the
+            # attribute loop (this parser runs inside try_parse, so throwing
+            # here would be swallowed by backtracking).
+            return (name, RawTerm("__agg_missing_lambda__", RawTerm[]))
         end
-        return (name, ret_term)
+        # A sub-query 'from ... where ... return t' without an aggregate
+        # clause would silently drop the from/where parts; reject it via a
+        # marker checked after the attribute loop.
+        return (name, RawTerm("__subquery_no_agg__", RawTerm[]))
     end
 
     # Simple form: name -> term

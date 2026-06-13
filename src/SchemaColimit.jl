@@ -78,7 +78,7 @@ struct SchemaColimitLiteralExp
 end
 
 """Modify an existing schema colimit: rename/remove entities, FKs, attributes."""
-struct SchemaColimitModify <: Any
+struct SchemaColimitModify
     base_name::String
     rename_ens::Vector{Tuple{String,String}}
     rename_fks::Vector{Tuple{String,String}}
@@ -172,7 +172,8 @@ function eval_schema_colimit(opts::CQLOptions, ts::Typeside,
                              entity_eqs::Vector{Tuple{String, String}},
                              path_eqs::Vector{Tuple{RawTerm, RawTerm}};
                              obs_eqs::Vector{Tuple{String,Union{Nothing,String},RawTerm,RawTerm}}=Tuple{String,Union{Nothing,String},RawTerm,RawTerm}[],
-                             entity_isos::Vector{Tuple{String,String,String}}=Tuple{String,String,String}[])::SchemaColimitResult
+                             entity_isos::Vector{Tuple{String,String,String}}=Tuple{String,String,String}[],
+                             edge_identifications::Vector{Tuple{String,String,CQLMapping}}=Tuple{String,String,CQLMapping}[])::SchemaColimitResult
     uf = SymbolUF()
 
     # Step 1: Prefix all entities as SchemaName_EntityName
@@ -244,6 +245,28 @@ function eval_schema_colimit(opts::CQLOptions, ts::Typeside,
             new_lhs = _prefix_type_term(sname, eq.lhs, fk_prefix_map, att_prefix_map)
             new_rhs = _prefix_type_term(sname, eq.rhs, fk_prefix_map, att_prefix_map)
             push!(combined_obs_eqs, (pen, Equation(new_lhs, new_rhs)))
+        end
+    end
+
+    # Step 3a': Identify FK/attribute copies along edge mappings (pushout):
+    # for an edge src_node -> tgt_node with mapping M, each fk f of the source
+    # schema is equated with its image path M(f), and likewise for attributes
+    for (src_node, tgt_node, m) in edge_identifications
+        for (f, term) in m.fks
+            haskey(m.src.fks, f) || continue
+            src_en = m.src.fks[f][1]
+            lhs = CQLFk(fk_prefix_map[(src_node, f)], CQLVar(Symbol("_unit")))
+            rhs = _prefix_entity_term(tgt_node, term, fk_prefix_map)
+            en = canonical[prefix_map[(src_node, src_en)]]
+            lhs == rhs || push!(combined_path_eqs, (en, Equation(lhs, rhs)))
+        end
+        for (a, term) in m.atts
+            haskey(m.src.atts, a) || continue
+            src_en = m.src.atts[a][1]
+            lhs = CQLAtt(att_prefix_map[(src_node, a)], CQLVar(Symbol("_unit")))
+            rhs = _prefix_type_term(tgt_node, term, fk_prefix_map, att_prefix_map)
+            en = canonical[prefix_map[(src_node, src_en)]]
+            lhs == rhs || push!(combined_obs_eqs, (en, Equation(lhs, rhs)))
         end
     end
 
@@ -428,7 +451,8 @@ function _resolve_colimit_name(name::Symbol, qualified_names)::Union{Symbol, Not
         end
     end
     length(matches) == 1 && return matches[1]
-    length(matches) > 1 && return matches[1]  # ambiguous — use first match
+    length(matches) > 1 && throw(CQLException(
+        "Ambiguous name $name in schema colimit: matches $(join(sort(matches), ", ")); use a qualified name"))
     nothing
 end
 
@@ -675,9 +699,11 @@ function eval_modify_colimit(base::SchemaColimitResult,
     end
 
     removed_att_syms = Set{Symbol}()
-    for (old, _) in remove_atts
+    removed_att_replacement = Dict{Symbol, Vector{Symbol}}()  # removed att → replacement path (fks..., att)
+    for (old, replacement) in remove_atts
         att_sym = _extract_att_name(old, sch, en_reverse)
         push!(removed_att_syms, att_sym)
+        removed_att_replacement[att_sym] = Symbol.(split(replacement, "."))
     end
 
     # Collect att renames and detect duplicate target names
@@ -745,21 +771,63 @@ function eval_modify_colimit(base::SchemaColimitResult,
         end
     end
 
+    # Build removed-attribute path substitutions: a replacement path is zero or
+    # more FKs followed by an attribute (e.g. "manager.salary" or just "salary")
+    removed_att_paths = Dict{Symbol, Vector{Symbol}}()
+    for (removed, repl_path) in removed_att_replacement
+        cur_entity = get(en_rename, sch.atts[removed][1], sch.atts[removed][1])
+
+        resolved = Symbol[]
+        for (i, name) in enumerate(repl_path)
+            if i < length(repl_path)
+                # FK step, entity-context-aware like the removed-FK resolution
+                actual_fk = if haskey(new_fks, name) && new_fks[name][1] == cur_entity
+                    name
+                else
+                    qualified = Symbol(cur_entity, :__, name)
+                    haskey(new_fks, qualified) ? qualified : get(fk_rename, name, name)
+                end
+                push!(resolved, actual_fk)
+                if haskey(new_fks, actual_fk)
+                    cur_entity = new_fks[actual_fk][2]
+                end
+            else
+                # Final step is the attribute
+                actual_att = if haskey(new_atts, name) && new_atts[name][1] == cur_entity
+                    name
+                else
+                    qualified = Symbol(cur_entity, :__, name)
+                    haskey(new_atts, qualified) ? qualified : get(att_rename, name, name)
+                end
+                push!(resolved, actual_att)
+            end
+        end
+
+        if length(resolved) == 1
+            # Pure rename to another attribute
+            att_rename[removed] = resolved[1]
+        else
+            renamed_att = get(att_rename, removed, removed)
+            removed_att_paths[renamed_att] = resolved
+        end
+    end
+
     # Translate path and obs equations with renames and removal substitutions
+    subst_removed = t -> _subst_removed_att_paths(
+        _subst_removed_fk_paths(_rename_eq_term(t, en_rename, fk_rename, att_rename),
+                                removed_fk_paths),
+        removed_att_paths)
+
     new_peqs = Set{Tuple{Symbol, Equation}}()
     for (en, eq) in sch.path_eqs
         new_en = get(en_rename, en, en)
-        new_lhs = _subst_removed_fk_paths(_rename_eq_term(eq.lhs, en_rename, fk_rename, att_rename), removed_fk_paths)
-        new_rhs = _subst_removed_fk_paths(_rename_eq_term(eq.rhs, en_rename, fk_rename, att_rename), removed_fk_paths)
-        push!(new_peqs, (new_en, Equation(new_lhs, new_rhs)))
+        push!(new_peqs, (new_en, Equation(subst_removed(eq.lhs), subst_removed(eq.rhs))))
     end
 
     new_oeqs = Set{Tuple{Symbol, Equation}}()
     for (en, eq) in sch.obs_eqs
         new_en = get(en_rename, en, en)
-        new_lhs = _subst_removed_fk_paths(_rename_eq_term(eq.lhs, en_rename, fk_rename, att_rename), removed_fk_paths)
-        new_rhs = _subst_removed_fk_paths(_rename_eq_term(eq.rhs, en_rename, fk_rename, att_rename), removed_fk_paths)
-        push!(new_oeqs, (new_en, Equation(new_lhs, new_rhs)))
+        push!(new_oeqs, (new_en, Equation(subst_removed(eq.lhs), subst_removed(eq.rhs))))
     end
 
     # Build new schema
@@ -797,14 +865,12 @@ function eval_modify_colimit(base::SchemaColimitResult,
         end
         m_fks = Dict{Symbol, CQLTerm}()
         for (fk, term) in m.fks
-            renamed = _rename_eq_term(term, en_rename, fk_rename, att_rename)
-            # Apply multi-step path substitutions for removed FKs
-            m_fks[fk] = _subst_removed_fk_paths(renamed, removed_fk_paths)
+            # Apply renames plus multi-step substitutions for removed FKs/atts
+            m_fks[fk] = subst_removed(term)
         end
         m_atts = Dict{Symbol, CQLTerm}()
         for (att, term) in m.atts
-            renamed = _rename_eq_term(term, en_rename, fk_rename, att_rename)
-            m_atts[att] = _subst_removed_fk_paths(renamed, removed_fk_paths)
+            m_atts[att] = subst_removed(term)
         end
         new_mappings[sname] = CQLMapping(m.src, new_schema, m_ens, m_fks, m_atts)
     end
@@ -858,6 +924,31 @@ function _subst_removed_fk_paths(t::CQLTerm, paths::Dict{Symbol, Vector{Symbol}}
         return CQLAtt(t.att, _subst_removed_fk_paths(t.arg, paths))
     elseif t isa CQLSym
         return CQLSym(t.sym, CQLTerm[_subst_removed_fk_paths(a, paths) for a in t.args])
+    else
+        return t
+    end
+end
+
+"""Substitute removed attribute references with replacement paths.
+A path [fk1, ..., fkN, att] means CQLAtt(:removed, arg) becomes
+CQLAtt(att, CQLFk(fkN, ... CQLFk(fk1, arg)))."""
+function _subst_removed_att_paths(t::CQLTerm, paths::Dict{Symbol, Vector{Symbol}})::CQLTerm
+    isempty(paths) && return t
+    if t isa CQLAtt
+        inner = _subst_removed_att_paths(t.arg, paths)
+        if haskey(paths, t.att)
+            path = paths[t.att]
+            result = inner
+            for fk in path[1:end-1]
+                result = CQLFk(fk, result)
+            end
+            return CQLAtt(path[end], result)
+        end
+        return CQLAtt(t.att, inner)
+    elseif t isa CQLFk
+        return CQLFk(t.fk, _subst_removed_att_paths(t.arg, paths))
+    elseif t isa CQLSym
+        return CQLSym(t.sym, CQLTerm[_subst_removed_att_paths(a, paths) for a in t.args])
     else
         return t
     end

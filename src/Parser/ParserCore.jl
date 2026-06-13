@@ -78,6 +78,22 @@ function parse_parens!(ps::ParseState, parser)
     result
 end
 
+"""Check if a word at the current position is followed by '=' (indicating it's a
+variable assignment, not a keyword)."""
+function is_followed_by_eq(ps::ParseState, word::String)::Bool
+    saved = save_pos(ps)
+    try
+        expect!(ps, word)
+        skip_ws!(ps)
+        result = !at_end(ps) && peek_char(ps) == '='
+        restore_pos!(ps, saved)
+        return result
+    catch
+        restore_pos!(ps, saved)
+        return false
+    end
+end
+
 # ============================================================================
 # Raw term parsing
 # ============================================================================
@@ -154,8 +170,11 @@ function parse_raw_term!(ps::ParseState)::RawTerm
     parse_error(ps, "Expected term")
 end
 
-"""Check for @Type annotation after a term (no whitespace between term and @)."""
+"""Check for an optional @Type annotation after a term. Whitespace is allowed
+between the term and the '@' so that `x @Int` and `f(x) @Int` parse alike
+('@' is not used anywhere else in the grammar, so this is unambiguous)."""
 function _maybe_type_annotation!(ps::ParseState, term::RawTerm)::RawTerm
+    skip_ws!(ps)
     if !at_end(ps) && peek_char(ps) == '@'
         advance!(ps)  # consume @
         type_name = read_word!(ps)  # allow reserved words as type names

@@ -125,6 +125,8 @@ function exp_deps(e::Exp)::Vector{Tuple{String,Kind}}
         deps(body)
     elseif body isa ConstraintsFromSchema
         deps(body)
+    elseif body isa CheckCommand
+        deps(body)
     elseif body isa CommandExportJdbc
         [(body.instance_name, INSTANCE)]
     elseif body isa CommandExportOdbc

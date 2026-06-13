@@ -24,23 +24,30 @@ end
 
 """Topological sort. Returns sorted vertices or throws on cycle."""
 function tsort(g::SimpleGraph{T}) where T
-    no_incoming = [v for v in g.vertices if isempty(inbound(v, g))]
-    result = T[]
-    remaining = SimpleGraph(copy(g.vertices), copy(g.edges))
-    queue = copy(no_incoming)
+    # Deduplicate: callers may register the same dependency edge more than
+    # once, which must not make a vertex appear twice in the result
+    verts = unique(g.vertices)
+    edges = unique(g.edges)
 
+    indeg = Dict{T,Int}(v => 0 for v in verts)
+    out = Dict{T,Vector{T}}(v => T[] for v in verts)
+    for (s, t) in edges
+        push!(out[s], t)
+        indeg[t] += 1
+    end
+
+    queue = [v for v in verts if indeg[v] == 0]
+    result = T[]
     while !isempty(queue)
         n = popfirst!(queue)
         push!(result, n)
-        for (_, m) in outbound(n, remaining)
-            remaining = remove_edge(remaining, (n, m))
-            if isempty(inbound(m, remaining))
-                push!(queue, m)
-            end
+        for m in out[n]
+            indeg[m] -= 1
+            indeg[m] == 0 && push!(queue, m)
         end
     end
 
-    if !isempty(remaining.edges)
+    if length(result) != length(verts)
         throw(CQLException("There is at least one cycle in the graph."))
     end
 

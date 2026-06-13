@@ -28,7 +28,18 @@ function eval_exp!(env::Env, e::Exp)
             end
         elseif e.kind == COMMAND || e.kind == COMMENT
             cmd = e.body
-            if cmd isa CommandExecJdbc
+            if cmd isa CheckCommand
+                haskey(env.constraints, cmd.constraints_name) || throw(CQLException(
+                    "check $(e.name): undefined constraints $(cmd.constraints_name)"))
+                haskey(env.instances, cmd.instance_name) || throw(CQLException(
+                    "check $(e.name): undefined instance $(cmd.instance_name)"))
+                violations = constraint_violations(
+                    env.constraints[cmd.constraints_name],
+                    env.instances[cmd.instance_name])
+                isempty(violations) || throw(CQLException(
+                    "check $(e.name) failed: instance $(cmd.instance_name) does not " *
+                    "satisfy $(cmd.constraints_name): $(join(violations, " / "))"))
+            elseif cmd isa CommandExecJdbc
                 local_opts = env.options
                 eval_exec_jdbc(cmd.conn, cmd.sqls, local_opts)
             elseif cmd isa CommandExportJdbc

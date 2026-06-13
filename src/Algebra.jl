@@ -123,7 +123,9 @@ function repr_type(alg::Algebra, t::CQLTerm)::CQLTerm
     if t isa CQLSym
         CQLSym(t.sym, CQLTerm[repr_type(alg, a) for a in t.args])
     elseif t isa CQLSk
-        alg.repr_y[t.sk]
+        # repr_y is keyed by the type-carrier element type Y, which is TalgGen
+        # for initial-instance algebras and Symbol for saturated ones
+        haskey(alg.repr_y, t.sk) ? alg.repr_y[t.sk] : alg.repr_y[TalgGen(Left(t.sk))]
     else
         error("Cannot repr type term: $t")
     end

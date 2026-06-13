@@ -209,10 +209,11 @@ function all_sorts_inhabited(col::Collage)::Bool
     changed = true
     while changed
         changed = false
-        for (_, (src, _tgt)) in col.cfks
-            if get(en_inhabited, src, false)
-                # FK can produce tgt, but doesn't inhabit new entity per se
-                # Actually FK from inhabited entity means entity is reachable but carrier is entity
+        for (_, (src, tgt)) in col.cfks
+            if get(en_inhabited, src, false) && !get(en_inhabited, tgt, false)
+                # Fk(fk, t) with t : src is a ground term of sort tgt
+                en_inhabited[tgt] = true
+                changed = true
             end
         end
         for (_, (en, ty)) in col.catts

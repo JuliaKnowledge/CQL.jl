@@ -19,7 +19,12 @@ struct EGD
     premises::Vector{Equation}                     # where-clause equations (using CQLVar for vars)
     exists_vars::Vector{Tuple{Symbol, Symbol}}     # (var_name, entity) existential pairs (empty for EGDs)
     conclusions::Vector{Equation}                  # conclusion equations
+    unique::Bool                                   # 'exists unique': duplicate witnesses get merged
 end
+
+# Backward-compatible constructor (plain 'exists')
+EGD(vars, premises, exists_vars, conclusions) =
+    EGD(vars, premises, exists_vars, conclusions, false)
 
 """Check if an ED is a TGD (has existential variables)."""
 is_tgd(egd::EGD) = !isempty(egd.exists_vars)
@@ -73,6 +78,15 @@ end
 struct ConstraintsFromSchema
     schema_ref::SchemaExp
 end
+
+"""Command body: check ConstraintsName InstanceName"""
+struct CheckCommand
+    constraints_name::String
+    instance_name::String
+end
+
+deps(e::CheckCommand)::Vector{Tuple{String,Kind}} =
+    [(e.constraints_name, CONSTRAINTS), (e.instance_name, INSTANCE)]
 
 function deps(e::ConstraintsFromSchema)::Vector{Tuple{String,Kind}}
     deps(e.schema_ref)
@@ -284,12 +298,25 @@ end
 # Global counter for Skolem generators
 const _chase_sk_counter = Ref(0)
 
+"""Find the largest N such that chase_sk_N is already a generator/skolem name."""
+function _max_chase_sk(pres::Presentation)::Int
+    maxn = 0
+    for name in Iterators.flatten((keys(pres.gens), keys(pres.sks)))
+        m = match(r"^chase_sk_(\d+)$", string(name))
+        m === nothing && continue
+        maxn = max(maxn, parse(Int, m.captures[1]))
+    end
+    maxn
+end
+
 """Run the chase algorithm: apply constraints to an instance until fixed point."""
 function chase(constraints::CQLConstraints, inst::CQLInstance, opts::CQLOptions;
                max_iters::Int=100)::CQLInstance
     current = inst
     sch = constraints.schema
-    _chase_sk_counter[] = 0
+    # Start past any chase_sk_N already present (e.g. from a previous chase):
+    # reusing a name would silently rebind the existing generator
+    _chase_sk_counter[] = _max_chase_sk(inst.pres)
 
     for iter in 1:max_iters
         new_eqs = Set{Equation}()
@@ -309,6 +336,10 @@ function chase(constraints::CQLConstraints, inst::CQLInstance, opts::CQLOptions;
         end
 
         # Merge new equations and generators with current presentation
+        for g in keys(new_gens)
+            haskey(current.pres.gens, g) && throw(CQLException(
+                "Chase generator name collision: $g already exists"))
+        end
         merged_gens = merge(copy(current.pres.gens), new_gens)
         merged_eqs = union(current.pres.eqs, new_eqs)
         # Preserve gen_order: current order + new gens appended
@@ -369,6 +400,34 @@ function _compute_premise_groups(premises::Vector{Equation}, var_names::Vector{S
     groups
 end
 
+"""Check whether an instance satisfies a set of constraints, i.e. no chase
+step would fire. Returns a vector of human-readable violation descriptions
+(empty when the instance satisfies the constraints)."""
+function constraint_violations(constraints::CQLConstraints,
+                               inst::CQLInstance)::Vector{String}
+    sch = constraints.schema
+    violations = String[]
+    saved_counter = _chase_sk_counter[]
+    alg = inst.algebra
+    for (i, egd) in enumerate(constraints.egds)
+        new_eqs = Set{Equation}()
+        new_gens = Dict{Symbol, Symbol}()
+        if is_tgd(egd)
+            _chase_tgd!(new_eqs, new_gens, egd, alg, sch, inst.dp, inst.pres)
+        else
+            _chase_egd!(new_eqs, egd, alg, sch, inst.dp)
+        end
+        if !isempty(new_eqs) || !isempty(new_gens)
+            kind = is_tgd(egd) ? "TGD" : "EGD"
+            push!(violations, "$kind #$i is violated " *
+                  (isempty(new_eqs) ? "(missing witnesses)" :
+                   "(unsatisfied: $(join(collect(new_eqs), "; ")))"))
+        end
+    end
+    _chase_sk_counter[] = saved_counter
+    violations
+end
+
 """Process a single EGD against an algebra, collecting new equations."""
 function _chase_egd!(new_eqs::Set{Equation}, egd::EGD,
                      alg::Algebra, sch::CQLSchema, dp::Function)
@@ -394,7 +453,7 @@ function _enumerate_and_check!(new_eqs, egd, alg, sch, dp, var_names, var_carrie
                                assignment, idx, premise_groups)
     if idx > length(var_names)
         # Check any remaining premises (those needing all vars)
-        _check_premises(premise_groups[idx], assignment, alg, sch) || return
+        _check_premises(premise_groups[idx], assignment, alg, sch, dp) || return
         # Check conclusions - add equation if not already provable
         for ceq in egd.conclusions
             lhs = _ground_term(ceq.lhs, assignment, alg)
@@ -410,7 +469,7 @@ function _enumerate_and_check!(new_eqs, egd, alg, sch, dp, var_names, var_carrie
     for elem in var_carriers[idx]
         assignment[vname] = elem
         # Check premises that become fully determined after this variable
-        _check_premises(premise_groups[idx], assignment, alg, sch) || continue
+        _check_premises(premise_groups[idx], assignment, alg, sch, dp) || continue
         _enumerate_and_check!(new_eqs, egd, alg, sch, dp, var_names, var_carriers,
                               assignment, idx + 1, premise_groups)
     end
@@ -443,7 +502,7 @@ function _enumerate_and_check_tgd!(new_eqs, new_gens, egd, alg, sch, dp, pres,
                                     var_names, var_carriers, assignment, idx, premise_groups)
     if idx > length(var_names)
         # Check any remaining premises
-        _check_premises(premise_groups[idx], assignment, alg, sch) || return
+        _check_premises(premise_groups[idx], assignment, alg, sch, dp) || return
         # Check if witnesses already exist for existential vars
         if !_witnesses_exist(egd, assignment, alg, sch; dp=dp)
             # Fire TGD: create fresh Skolem generators for existential vars
@@ -471,7 +530,7 @@ function _enumerate_and_check_tgd!(new_eqs, new_gens, egd, alg, sch, dp, pres,
     for elem in var_carriers[idx]
         assignment[vname] = elem
         # Check premises that become fully determined after this variable
-        _check_premises(premise_groups[idx], assignment, alg, sch) || continue
+        _check_premises(premise_groups[idx], assignment, alg, sch, dp) || continue
         _enumerate_and_check_tgd!(new_eqs, new_gens, egd, alg, sch, dp, pres,
                                    var_names, var_carriers, assignment, idx + 1, premise_groups)
     end
@@ -556,13 +615,23 @@ function _ground_term_tgd(t::CQLTerm, assignment::Dict, alg::Algebra)::CQLTerm
     end
 end
 
+"""Compare two evaluated constraint values, consulting the decision procedure
+for type-side terms that are provably-but-not-syntactically equal."""
+function _constraint_vals_equal(lhs_val, rhs_val, dp::Function)::Bool
+    lhs_val == rhs_val && return true
+    if lhs_val isa CQLTerm && rhs_val isa CQLTerm
+        return dp(Equation(lhs_val, rhs_val))
+    end
+    false
+end
+
 """Check if all premises hold under the given assignment."""
 function _check_premises(premises::Vector{Equation}, assignment::Dict,
-                         alg::Algebra, sch::CQLSchema)::Bool
+                         alg::Algebra, sch::CQLSchema, dp::Function)::Bool
     for eq in premises
         lhs_val = _eval_constraint_term(eq.lhs, assignment, alg)
         rhs_val = _eval_constraint_term(eq.rhs, assignment, alg)
-        lhs_val == rhs_val || return false
+        _constraint_vals_equal(lhs_val, rhs_val, dp) || return false
     end
     true
 end

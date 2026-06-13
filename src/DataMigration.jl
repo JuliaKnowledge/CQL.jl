@@ -31,8 +31,23 @@ function eval_delta_instance(m::CQLMapping, inst::CQLInstance{X0,Y0}, opts::CQLO
         new_en[en] = Set{DX}([(en, x) for x in carrier(alg, en_t)])
     end
 
-    # Generator interpretation (populated below after building presentation)
-    new_gen = Dict{Symbol, DX}()
+    # One shared (entity, element) -> generator-name map, used by both the
+    # presentation and the algebra (gen/repr_x) so the names agree.
+    # Deterministic ordering so results are reproducible.
+    elem_to_gen = Dict{DX, Symbol}()
+    gen_order = Symbol[]
+    gen_id = Ref(0)
+    for en in sort(collect(keys(new_en)))
+        for elem in sort(collect(new_en[en]); by=string)
+            gen_id[] += 1
+            g = Symbol("delta_", gen_id[])
+            elem_to_gen[elem] = g
+            push!(gen_order, g)
+        end
+    end
+
+    # Generator interpretation: generator name -> carrier element
+    new_gen = Dict{Symbol, DX}(g => elem for (elem, g) in elem_to_gen)
 
     # FK interpretation
     new_fk = Dict{Symbol, Dict{DX, DX}}()
@@ -45,16 +60,17 @@ function eval_delta_instance(m::CQLMapping, inst::CQLInstance{X0,Y0}, opts::CQLO
         end
     end
 
-    # repr
+    # repr: each element is represented by its own presentation generator
     new_repr = Dict{DX, CQLTerm}()
-    for (en, xs) in new_en
-        for (e, x) in xs
-            new_repr[(e, x)] = CQLGen(Symbol(string(e, "_", repr_x(alg, x))))
-        end
+    for (elem, g) in elem_to_gen
+        new_repr[elem] = CQLGen(g)
     end
 
-    # Type carriers stay the same
-    new_ty = alg.ty
+    # Type carriers: defensive copies so the delta instance does not alias
+    # the source algebra's mutable state
+    new_ty = Dict{Symbol, Set{Y0}}(ty => copy(ys) for (ty, ys) in alg.ty)
+    new_repr_y = copy(alg.repr_y)
+    new_teqs = copy(alg.teqs)
 
     # nf_y: for attributes, compose with mapping
     new_nf_y = function(e)
@@ -69,22 +85,27 @@ function eval_delta_instance(m::CQLMapping, inst::CQLInstance{X0,Y0}, opts::CQLO
 
     new_alg = Algebra{DX, Y0}(
         src, new_en, new_gen, new_fk, new_repr,
-        new_ty, new_nf_y, alg.repr_y, alg.teqs,
+        new_ty, new_nf_y, new_repr_y, new_teqs,
     )
 
-    # Build presentation from algebra (including attribute equations for sigma)
-    (pres, elem_to_gen) = _delta_presentation(src, new_en, new_fk, new_nf_y, alg.repr_y)
+    # Build presentation from the algebra (generators, FK and attribute
+    # equations), sharing the same element-to-generator naming
+    pres = _delta_presentation(src, new_alg, elem_to_gen, gen_order)
 
-    # Populate gen mapping: generator name -> carrier element
-    for (elem, g) in elem_to_gen
-        new_gen[g] = elem
-    end
-
-    # Decision procedure translates back to T
+    # Decision procedure: evaluate both sides in the delta instance's own
+    # algebra and compare normal forms.  Type-side equalities that are not
+    # syntactically equal after normalization fall back to the target
+    # instance's prover on the translated equation.
     dp = function(eq)
-        l_translated = _translate_delta_term(m, alg, eq.lhs)
-        r_translated = _translate_delta_term(m, alg, eq.rhs)
-        inst.dp(Equation(l_translated, r_translated))
+        if _is_type_level(eq.lhs) || _is_type_level(eq.rhs)
+            lhs_nf = nf_type(new_alg, eq.lhs)
+            rhs_nf = nf_type(new_alg, eq.rhs)
+            lhs_nf == rhs_nf && return true
+            inst.dp(Equation(_translate_delta_term(m, alg, new_gen, eq.lhs),
+                             _translate_delta_term(m, alg, new_gen, eq.rhs)))
+        else
+            nf_entity(new_alg, eq.lhs) == nf_entity(new_alg, eq.rhs)
+        end
     end
 
     CQLInstance{DX, Y0}(src, pres, dp, new_alg)
@@ -116,53 +137,45 @@ function _eval_type_path_in_algebra(alg::Algebra, t::CQLTerm, x)::CQLTerm
     end
 end
 
-"""Build a presentation and element-to-generator mapping for a delta instance."""
-function _delta_presentation(src, new_en, new_fk,
-                             nf_y=nothing, repr_y=nothing)
+"""Build a presentation for a delta instance from its algebra and the shared
+element-to-generator-name map."""
+function _delta_presentation(src, alg::Algebra, elem_to_gen, gen_order::Vector{Symbol})
     gens = Dict{Symbol, Symbol}()
     sks = Dict{Symbol, Symbol}()
     eqs = Set{Equation}()
 
-    gen_id = Ref(0)
-    elem_to_gen = Dict()
-    gen_order = Symbol[]
-
-    for (en, xs) in new_en
-        for elem in xs
-            gen_id[] += 1
-            g = Symbol("delta_", gen_id[])
-            gens[g] = en
-            elem_to_gen[elem] = g
-            push!(gen_order, g)
-        end
+    for (elem, g) in elem_to_gen
+        gens[g] = elem[1]
     end
 
-    for (fk, fk_map) in new_fk
+    # FK equations
+    for (fk, fk_map) in alg.fk
         for (from_elem, to_elem) in fk_map
-            if haskey(elem_to_gen, from_elem) && haskey(elem_to_gen, to_elem)
-                push!(eqs, Equation(
-                    CQLFk(fk, CQLGen(elem_to_gen[from_elem])),
-                    CQLGen(elem_to_gen[to_elem]),
-                ))
-            end
+            haskey(elem_to_gen, from_elem) ||
+                throw(CQLException("Delta: no generator for element $from_elem"))
+            haskey(elem_to_gen, to_elem) ||
+                throw(CQLException("Delta: no generator for element $to_elem"))
+            push!(eqs, Equation(
+                CQLFk(fk, CQLGen(elem_to_gen[from_elem])),
+                CQLGen(elem_to_gen[to_elem]),
+            ))
         end
     end
 
-    # Add attribute equations from algebra (needed for sigma propagation)
-    if nf_y !== nothing && repr_y !== nothing
-        for (att, (src_en, _)) in src.atts
-            for elem in get(new_en, src_en, Set())
-                g = get(elem_to_gen, elem, nothing)
-                g === nothing && continue
-                val = nf_y(Right((elem, att)))
-                # Convert to presentation term using repr_y
-                val_term = _nf_to_pres_term(val, repr_y, sks)
-                push!(eqs, Equation(CQLAtt(att, CQLGen(g)), val_term))
-            end
+    # Attribute equations: Att(Gen) = ground type-side value from the algebra.
+    # Skolem (labelled-null) values are declared as presentation Skolems so
+    # sigma over a delta instance keeps all attribute data.
+    for (att, (att_en, att_ty)) in src.atts
+        haskey(alg.en, att_en) || continue
+        for elem in alg.en[att_en]
+            g = elem_to_gen[elem]
+            val = eval_att(alg, att, elem)
+            push!(eqs, Equation(CQLAtt(att, CQLGen(g)), val))
+            _collect_coeval_sks!(sks, val, att_ty)
         end
     end
 
-    (Presentation(gens, sks, eqs, gen_order), elem_to_gen)
+    Presentation(gens, sks, eqs, gen_order)
 end
 
 """Convert a normalized type-algebra term to a presentation term,
@@ -187,17 +200,20 @@ function _nf_to_pres_term(t::CQLTerm, repr_y, sks::Dict{Symbol,Symbol})::CQLTerm
     end
 end
 
-"""Translate a delta instance term back to the target schema."""
-function _translate_delta_term(m::CQLMapping, alg::Algebra, t::CQLTerm)::CQLTerm
+"""Translate a delta instance term back to the target schema, using the
+delta algebra's generator map (delta generator name -> (entity, element))."""
+function _translate_delta_term(m::CQLMapping, alg::Algebra, gen_map::Dict, t::CQLTerm)::CQLTerm
     if t isa CQLGen
-        # Look up the original element
-        repr_x(alg, t.gen)  # simplified: in practice need proper mapping
+        haskey(gen_map, t.gen) ||
+            throw(CQLException("Unknown delta generator: $(t.gen)"))
+        (_, x) = gen_map[t.gen]
+        repr_x(alg, x)
     elseif t isa CQLFk
-        subst_term(m.fks[t.fk], _translate_delta_term(m, alg, t.arg))
+        subst_term(m.fks[t.fk], _translate_delta_term(m, alg, gen_map, t.arg))
     elseif t isa CQLAtt
-        subst_term(m.atts[t.att], _translate_delta_term(m, alg, t.arg))
+        subst_term(m.atts[t.att], _translate_delta_term(m, alg, gen_map, t.arg))
     elseif t isa CQLSym
-        CQLSym(t.sym, CQLTerm[_translate_delta_term(m, alg, a) for a in t.args])
+        CQLSym(t.sym, CQLTerm[_translate_delta_term(m, alg, gen_map, a) for a in t.args])
     elseif t isa CQLSk
         t
     else
@@ -384,22 +400,54 @@ function eval_counit_transform(m::CQLMapping, inst::CQLInstance, opts::CQLOption
     CQLTransform(sigma_delta, inst, gens, sks)
 end
 
-"""Evaluate delta on a transform."""
+"""Evaluate delta on a transform.
+
+Given h : I → J over the target schema, Δ_F(h) sends the delta generator for
+(e, x) — where x is an element of I at entity F(e) — to the delta generator
+for (e, h(x)).  h(x) is computed by mapping x's representation through h's
+generator assignments and normalizing in J's algebra."""
 function eval_delta_transform(m::CQLMapping, tr::CQLTransform, opts::CQLOptions)
     src_delta = eval_delta_instance(m, tr.src, opts)
     dst_delta = eval_delta_instance(m, tr.dst, opts)
 
-    # Build transform between delta instances
-    new_gens = Dict{Symbol,CQLTerm}()
-    for (g, en) in src_delta.pres.gens
-        # Map generator through original transform's algebra
-        # This is the categorical construction
-        new_gens[g] = CQLGen(g)  # Simplified; proper impl traces through algebras
+    # Reverse map for the destination delta: (entity, element) -> generator name
+    dst_elem_to_gen = Dict{Any, Symbol}()
+    for (g, elem) in dst_delta.algebra.gen
+        dst_elem_to_gen[elem] = g
     end
 
+    new_gens = Dict{Symbol,CQLTerm}()
+    src_to_dst_elem = Dict{Symbol, Any}()  # src delta gen -> dst delta element
+    for (g, en) in src_delta.pres.gens
+        (e, x) = src_delta.algebra.gen[g]
+        x_term = repr_x(tr.src.algebra, x)
+        mapped_term = _apply_transform_subst(tr, x_term)
+        x_mapped = _eval_gen_term_in_algebra(tr.dst.algebra, mapped_term)
+        x_mapped === nothing && throw(CQLException(
+            "delta transform: cannot evaluate image of generator $g (term $mapped_term)"))
+        dst_gen = get(dst_elem_to_gen, (e, x_mapped), nothing)
+        dst_gen === nothing && throw(CQLException(
+            "delta transform: no generator for element ($e, $x_mapped) in codomain delta instance"))
+        new_gens[g] = CQLGen(dst_gen)
+        src_to_dst_elem[g] = (e, x_mapped)
+    end
+
+    # Map attribute-derived Skolems: the labelled null observed at (e, x).att
+    # maps to the value observed at (e, h(x)).att in the codomain delta.
     new_sks = Dict{Symbol,CQLTerm}()
+    for (g, en) in src_delta.pres.gens
+        elem = src_delta.algebra.gen[g]
+        for (att, (att_en, _)) in m.src.atts
+            att_en == en || continue
+            val = eval_att(src_delta.algebra, att, elem)
+            if val isa CQLSk && haskey(src_delta.pres.sks, val.sk) && !haskey(new_sks, val.sk)
+                new_sks[val.sk] = eval_att(dst_delta.algebra, att, src_to_dst_elem[g])
+            end
+        end
+    end
     for (s, _) in src_delta.pres.sks
-        new_sks[s] = CQLSk(s)
+        haskey(new_sks, s) || throw(CQLException(
+            "delta transform: cannot map Skolem $s of domain delta instance"))
     end
 
     CQLTransform(src_delta, dst_delta, new_gens, new_sks)

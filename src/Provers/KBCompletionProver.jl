@@ -708,6 +708,7 @@ function kb_complete(eqs::Vector{Equation}, prec::Dict{Symbol,Int};
 
     pending = Equation[eq for eq in eqs]
     start_time = time()
+    complete = true
 
     # Reset var counter to stay within pre-allocated pool
     _kb_var_counter[] = 0
@@ -731,7 +732,11 @@ function kb_complete(eqs::Vector{Equation}, prec::Dict{Symbol,Int};
     last_rule_count = 0
 
     iter = 0
-    while !isempty(pending) && iter < max_iters
+    while !isempty(pending)
+        if iter >= max_iters
+            complete = false
+            break
+        end
         iter += 1
         if time() - start_time > timeout_seconds
             break
@@ -783,11 +788,15 @@ function kb_complete(eqs::Vector{Equation}, prec::Dict{Symbol,Int};
         elseif cmp == :LT
             new_rule = RewriteRule(rhs_nf, lhs_nf)
         else
-            # Try size-based orientation as fallback
+            # Try size-based orientation as fallback. A rule may not introduce
+            # variables absent from its LHS (such rules break termination and
+            # the rewrite relation itself), so check the variable condition.
             sl = term_size(lhs_nf); sr = term_size(rhs_nf)
-            if sl > sr
+            lhs_vars = Set(term_vars(lhs_nf))
+            rhs_vars = Set(term_vars(rhs_nf))
+            if sl > sr && issubset(rhs_vars, lhs_vars)
                 new_rule = RewriteRule(lhs_nf, rhs_nf)
-            elseif sr > sl
+            elseif sr > sl && issubset(lhs_vars, rhs_vars)
                 new_rule = RewriteRule(rhs_nf, lhs_nf)
             else
                 push!(passive, Equation(lhs_nf, rhs_nf))
@@ -864,16 +873,18 @@ function _check_passive(rules::Vector{RewriteRule}, passive::Vector{Equation},
     t1 == t2 && return true
     max_depth <= 0 && return false
 
-    # Try each passive equation as a rewrite in both directions on t1
-    for peq in passive
-        for (from, to) in [(peq.lhs, peq.rhs), (peq.rhs, peq.lhs)]
-            for new_t1 in _apply_eq_at_all_positions(from, to, t1)
-                new_t1_nf = normalize(rules, new_t1)
-                if new_t1_nf == t2
-                    return true
-                end
-                if max_depth > 1 && _check_passive(rules, passive, new_t1_nf, t2; max_depth=max_depth-1)
-                    return true
+    # Try each passive equation as a rewrite in both directions, on both sides
+    for (s, t) in ((t1, t2), (t2, t1))
+        for peq in passive
+            for (from, to) in [(peq.lhs, peq.rhs), (peq.rhs, peq.lhs)]
+                for new_s in _apply_eq_at_all_positions(from, to, s)
+                    new_s_nf = normalize(rules, new_s)
+                    if new_s_nf == t
+                        return true
+                    end
+                    if max_depth > 1 && _check_passive(rules, passive, new_s_nf, t; max_depth=max_depth-1)
+                        return true
+                    end
                 end
             end
         end
@@ -916,7 +927,7 @@ end
 
 # Global cache for completed rule sets to avoid re-running KB completion
 # when the same equations appear across typeside/schema/instance stages.
-const _KB_CACHE = Dict{UInt64, Tuple{Vector{RewriteRule}, Vector{Equation}}}()
+const _KB_CACHE = Dict{UInt64, Tuple{Vector{RewriteRule}, Vector{Equation}, Bool}}()
 const _KB_CACHE_LOCK = ReentrantLock()
 
 # Cache: function symbols → which precedence ordering worked (to avoid retrying wrong orderings)
@@ -1015,10 +1026,13 @@ function kb_completion_prover(col::Collage, opts::CQLOptions)
         Bool[false, true]
     end
 
-    # Run completion, trying each precedence candidate
+    # Run completion, trying each precedence candidate; prefer the first one
+    # that completes, falling back to the first incomplete result otherwise
     timeout_seconds = get_int(opts, TIMEOUT)
     local rules::Vector{RewriteRule}
     local passive::Vector{Equation}
+    complete = false
+    have_result = false
     last_err = nothing
     cached = false
 
@@ -1027,8 +1041,9 @@ function kb_completion_prover(col::Collage, opts::CQLOptions)
         cache_key = _kb_cache_key(eqs, prec)
         lock(_KB_CACHE_LOCK) do
             if haskey(_KB_CACHE, cache_key)
-                (rules, passive) = _KB_CACHE[cache_key]
+                (rules, passive, complete) = _KB_CACHE[cache_key]
                 cached = true
+                have_result = true
             end
         end
         cached && break
@@ -1056,10 +1071,12 @@ function kb_completion_prover(col::Collage, opts::CQLOptions)
                     throw(CQLException("KB completion did not converge with precedence ordering #$idx"))
                 end
                 last_err = nothing
+                complete = converged
+                have_result = true
                 # Cache the result
                 cache_key = _kb_cache_key(eqs, prec)
                 lock(_KB_CACHE_LOCK) do
-                    _KB_CACHE[cache_key] = (rules, passive)
+                    _KB_CACHE[cache_key] = (rules, passive, converged)
                 end
                 # Save precedence hint for future calls with overlapping symbols
                 if !has_custom_prec && converged && idx <= length(ra_flags)
@@ -1074,7 +1091,7 @@ function kb_completion_prover(col::Collage, opts::CQLOptions)
             end
         end
     end
-    if last_err !== nothing
+    if !have_result
         throw(CQLException("KB Completion failed: $(last_err isa CQLException ? last_err.msg : sprint(showerror, last_err))"))
     end
 
@@ -1088,11 +1105,15 @@ function kb_completion_prover(col::Collage, opts::CQLOptions)
         rn = normalize_innermost(rule_idx, r)
         ln == rn && return true
         # Unfailing: try passive equations bidirectionally
-        if !isempty(passive)
-            _check_passive(rules, passive, ln, rn)
-        else
-            false
+        if !isempty(passive) && _check_passive(rules, passive, ln, rn)
+            return true
         end
+        # With an incomplete rule set, distinct normal forms are not evidence
+        # of inequality — refuse to answer rather than return a wrong "false"
+        complete || throw(CQLException(
+            "Cannot decide $(eq): Knuth-Bendix completion hit a resource limit " *
+            "(increase timeout or supply completion_precedence)"))
+        false
     end
 
     prover

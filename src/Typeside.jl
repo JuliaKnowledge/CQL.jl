@@ -19,6 +19,8 @@ function Base.:(==)(a::Typeside, b::Typeside)
     a.tys == b.tys && a.syms == b.syms && a.eqs == b.eqs
 end
 
+Base.hash(ts::Typeside, h::UInt) = hash(ts.eqs, hash(ts.syms, hash(ts.tys, h)))
+
 function Base.show(io::IO, ts::Typeside)
     println(io, "typeside {")
     println(io, "  types")

@@ -118,7 +118,11 @@ function intern!(cc::CCState, t::CQLTerm)::Int
     uf_ensure!(cc.uf, id)  # initialize in union-find
 
     if t isa CQLVar
-        throw(CQLException("Congruence prover received variable - theory must be ground"))
+        # Treat query variables as fresh constants: with a ground theory, a
+        # universally quantified equation is provable iff it is provable with
+        # its variables frozen as fresh constants. The sigil prevents
+        # accidental congruence with a generator/skolem of the same name.
+        cc.sig[id] = (Symbol(":var:", t.name), Int[])
     elseif t isa CQLGen
         cc.sig[id] = (t.gen, Int[])
         push!(get!(Vector{Int}, cc.sym_index, t.gen), id)

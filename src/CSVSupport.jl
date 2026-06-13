@@ -46,9 +46,13 @@ function import_csv_instance(dir::AbstractString, schema::CQLSchema)
     for en in schema.ens
         filepath = joinpath(dir, string(en) * ".csv")
         isfile(filepath) || continue
-        for row in CSV.File(filepath)
+        csvfile = CSV.File(filepath)
+        :id in propertynames(csvfile) || throw(CQLException(
+            "CSV file for entity $en has no 'id' column: $filepath"))
+        for row in csvfile
             raw_id = _csv_cell(row, :id)
-            raw_id === nothing && continue
+            raw_id === nothing && throw(CQLException(
+                "Missing id value in a row of $filepath"))
             gen_sym = Symbol(string(en, "_", raw_id))
             gens[gen_sym] = en
             id_to_gen[en][raw_id] = gen_sym
@@ -64,13 +68,15 @@ function import_csv_instance(dir::AbstractString, schema::CQLSchema)
 
         for row in csvfile
             raw_id = _csv_cell(row, :id)
-            raw_id === nothing && continue
+            raw_id === nothing && throw(CQLException(
+                "Missing id value in a row of $filepath"))
             gen_sym = id_to_gen[en][raw_id]
 
             # Foreign key equations
             for (fk, (src, tgt)) in schema.fks
                 src == en || continue
-                fk in colnames || continue
+                fk in colnames || throw(CQLException(
+                    "CSV file for entity $en is missing foreign key column $fk"))
                 fk_id = _csv_cell(row, fk)
                 fk_id === nothing && throw(CQLException(
                     "Missing foreign key value for $fk in row id=$raw_id of $en"))
@@ -124,12 +130,14 @@ function export_csv_instance(inst::CQLInstance, dir::String)
     alg = inst.algebra
     sch = inst.schema
 
-    # Build globally unique ID mapping (sorted for deterministic output)
-    carrier_ids = Dict{Any, String}()
+    # Build globally unique ID mapping (sorted for deterministic output).
+    # Keyed by (entity, element): carrier elements of different entities may
+    # share representations, so the element alone is not a unique key.
+    carrier_ids = Dict{Tuple{Symbol, Any}, String}()
     id_counter = 0
     for en in sort(collect(sch.ens))
         for x in sort(collect(carrier(alg, en)); by=string)
-            carrier_ids[x] = string(id_counter)
+            carrier_ids[(en, x)] = string(id_counter)
             id_counter += 1
         end
     end
@@ -146,9 +154,9 @@ function export_csv_instance(inst::CQLInstance, dir::String)
         open(filepath, "w") do io
             println(io, join(_csv_quote.(headers), ","))
             for x in sort(collect(carrier(alg, en)); by=string)
-                vals = String[carrier_ids[x]]
-                for (fk, _) in fks_list
-                    push!(vals, carrier_ids[eval_fk(alg, fk, x)])
+                vals = String[carrier_ids[(en, x)]]
+                for (fk, tgt) in fks_list
+                    push!(vals, carrier_ids[(tgt, eval_fk(alg, fk, x))])
                 end
                 for (att, _) in atts_list
                     push!(vals, _term_to_csv(eval_att(alg, att, x)))

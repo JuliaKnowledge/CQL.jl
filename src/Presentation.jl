@@ -3,17 +3,21 @@ Instance presentations: generators, Skolem constants, and equations.
 """
 
 """A presentation of a CQL instance."""
-struct Presentation
+struct CQLPresentation
     gens::Dict{Symbol, Symbol}  # gen -> entity
     sks::Dict{Symbol, Symbol}   # sk -> type
     eqs::Set{Equation}          # ground equations (no context)
     gen_order::Vector{Symbol}   # insertion-ordered generator names
 end
 
-"""Create a Presentation, optionally with explicit generator order."""
-function Presentation(gens::Dict{Symbol, Symbol}, sks::Dict{Symbol, Symbol},
-                      eqs::Set{Equation})
-    Presentation(gens, sks, eqs, collect(keys(gens)))
+# Internal alias. Only CQLPresentation is exported: Catlab also exports a
+# `Presentation`, and exporting ours would make `using CQL, Catlab` ambiguous.
+const Presentation = CQLPresentation
+
+"""Create a presentation with default insertion order."""
+function CQLPresentation(gens::Dict{Symbol, Symbol}, sks::Dict{Symbol, Symbol},
+                         eqs::Set{Equation})
+    CQLPresentation(gens, sks, eqs, collect(keys(gens)))
 end
 
 function Base.show(io::IO, p::Presentation)
@@ -50,6 +54,14 @@ function presentation_to_collage(sch::CQLSchema, pres::Presentation)::Collage
     # with each generator of the appropriate entity.  This produces ground equations
     # so the congruence prover can be used, avoiding non-confluence issues in the
     # orthogonal prover when multiple FKs target the same entity.
+    #
+    # Grounding at generators alone is complete only when every carrier element
+    # of the quantified entities is a generator. An entity that is the target
+    # of some FK (or has no generators at all) can have FK-derived elements,
+    # so for those the original quantified equation must be kept as well —
+    # otherwise schema equations silently stop applying to non-generator rows.
+    fk_targets = Set{Symbol}(tgt for (_, (_, tgt)) in sch_col.cfks)
+    gen_entities = Set{Symbol}(values(pres.gens))
     for (ctx, eq) in sch_col.ceqs
         if isempty(ctx)
             push!(ceqs, (Ctx(), eq))
@@ -61,6 +73,9 @@ function presentation_to_collage(sch::CQLSchema, pres::Presentation)::Collage
             else
                 # Instantiate with all generator combinations for entity variables
                 _ground_schema_eq!(ceqs, eq, entity_vars, 1, Dict{Symbol,CQLTerm}(), pres.gens)
+                if any(en in fk_targets || !(en in gen_entities) for (_, en) in entity_vars)
+                    push!(ceqs, (ctx, eq))
+                end
             end
         end
     end

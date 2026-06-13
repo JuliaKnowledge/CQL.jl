@@ -250,6 +250,14 @@ struct CommandSkip end
 function _parse_command_body!(ps::ParseState)
     skip_ws!(ps)
 
+    # check ConstraintsName InstanceName — verify an instance satisfies constraints
+    if lookahead(ps, "check")
+        expect!(ps, "check")
+        c_name = read_identifier!(ps)
+        i_name = read_identifier!(ps)
+        return CheckCommand(c_name, i_name)
+    end
+
     # exec_jdbc "conn" { "sql1" "sql2" ... }
     if lookahead(ps, "exec_jdbc")
         expect!(ps, "exec_jdbc")

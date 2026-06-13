@@ -277,6 +277,14 @@ function occs_term(t::CQLTerm)::Dict{Head,Int}
             end
         elseif t isa CQLFk || t isa CQLAtt
             count!(t.arg)
+        elseif t isa CQLAgg
+            count!(t.ret_term)
+            count!(t.zero)
+            count!(t.lambda_body)
+            for eq in t.where_eqs
+                count!(eq.lhs)
+                count!(eq.rhs)
+            end
         end
     end
     count!(t)
@@ -293,6 +301,10 @@ function head_occurs(h::Head, t::CQLTerm)::Bool
         return any(a -> head_occurs(h, a), t.args)
     elseif t isa CQLFk || t isa CQLAtt
         return head_occurs(h, t.arg)
+    elseif t isa CQLAgg
+        return head_occurs(h, t.ret_term) || head_occurs(h, t.zero) ||
+               head_occurs(h, t.lambda_body) ||
+               any(eq -> head_occurs(h, eq.lhs) || head_occurs(h, eq.rhs), t.where_eqs)
     end
     false
 end
@@ -384,6 +396,14 @@ function replace_head(to_replace::Head, replacer::CQLTerm, t::CQLTerm)::CQLTerm
     elseif t isa CQLAtt
         na = replace_head(to_replace, replacer, t.arg)
         na === t.arg ? t : CQLAtt(t.att, na)
+    elseif t isa CQLAgg
+        CQLAgg(t.from_ctx,
+               [Equation(replace_head(to_replace, replacer, eq.lhs),
+                         replace_head(to_replace, replacer, eq.rhs)) for eq in t.where_eqs],
+               replace_head(to_replace, replacer, t.ret_term),
+               replace_head(to_replace, replacer, t.zero),
+               t.lambda_args,
+               replace_head(to_replace, replacer, t.lambda_body))
     else
         t
     end

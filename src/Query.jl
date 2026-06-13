@@ -45,11 +45,17 @@ end
 
 struct QueryToQuery <: QueryExp
     mapping::Any  # MappingExp (defined earlier)
+    options::Vector{Tuple{String,String}}
 end
+
+QueryToQuery(mapping) = QueryToQuery(mapping, Tuple{String,String}[])
 
 struct QueryToCoQuery <: QueryExp
     mapping::Any  # MappingExp (defined earlier)
+    options::Vector{Tuple{String,String}}
 end
+
+QueryToCoQuery(mapping) = QueryToCoQuery(mapping, Tuple{String,String}[])
 
 """Front query of constraint: front constraints index"""
 struct QueryFront <: QueryExp
@@ -279,6 +285,15 @@ function _replace_unit_var(t::CQLTerm, new_name::Symbol)::CQLTerm
     else
         t
     end
+end
+
+"""Build the name of a composed from-variable, checking for collisions in ctx."""
+function _composed_var_name(ctx::Dict{Symbol,Symbol}, g_var::Symbol, f_var::Symbol)::Symbol
+    new_var = Symbol(g_var, "__", f_var)
+    haskey(ctx, new_var) && throw(CQLException(
+        "Variable name collision while composing queries: $new_var " *
+        "(from $g_var and $f_var)"))
+    new_var
 end
 
 """Compose two queries: f : A -> B, g : B -> C => [f;g] : A -> C"""
@@ -524,7 +539,7 @@ end
 """Prefix variable names in a term."""
 function _prefix_query_term(t::CQLTerm, prefix::Symbol)::CQLTerm
     if t isa CQLVar
-        CQLVar(Symbol(prefix, "_", t.name))
+        CQLVar(Symbol(prefix, "__", t.name))
     elseif t isa CQLFk
         CQLFk(t.fk, _prefix_query_term(t.arg, prefix))
     elseif t isa CQLAtt
@@ -585,17 +600,19 @@ function _compose_query_type_term(t::CQLTerm, var_expansion, f_query, g_ctx; typ
             att_term = f_query.atts[t.att]
             return _apply_env_to_term(att_term, inner_env)
         else
-            # Att not in f's mapping — pass through with composed inner
-            return CQLAtt(t.att, first(values(inner_env)))
+            # Att not in f's mapping — pass through with composed inner.
+            # This is only well-defined when the composed environment binds a
+            # single variable (the one the attribute is applied to).
+            return CQLAtt(t.att, _single_env_term(inner_env, "attribute $(t.att)"))
         end
     elseif t isa CQLSym
         CQLSym(t.sym, CQLTerm[_compose_query_type_term(a, var_expansion, f_query, g_ctx; type_var_rename=type_var_rename) for a in t.args])
     elseif t isa CQLFk
         # Entity-level term appearing in a type context (shouldn't normally happen)
         env = _compose_query_entity_env(t, var_expansion, f_query, g_ctx)
-        first(values(env))
+        _single_env_term(env, "foreign key $(t.fk)")
     elseif t isa CQLVar && haskey(var_expansion, t.name)
-        first(values(var_expansion[t.name]))
+        _single_env_term(var_expansion[t.name], "variable $(t.name)")
     elseif t isa CQLVar && haskey(type_var_rename, t.name)
         CQLVar(type_var_rename[t.name])
     else
@@ -618,6 +635,22 @@ function _apply_type_var_rename(t::CQLTerm, rename::Dict{Symbol, Symbol})::CQLTe
     else
         t
     end
+end
+
+"""Extract the unique composed term from a variable environment.
+
+Used when a composed entity term must be referenced as a single term (e.g. an
+attribute application that passes through composition). The choice is only
+well-defined when the environment binds exactly one variable; anything else
+is ambiguous and rejected rather than silently picking a Dict-order-dependent
+entry."""
+function _single_env_term(env::Dict{Symbol, CQLTerm}, what::String)::CQLTerm
+    isempty(env) && throw(CQLException(
+        "Cannot compose queries: no composed term available for $what"))
+    length(env) > 1 && throw(CQLException(
+        "Cannot compose queries: ambiguous composed term for $what " *
+        "(candidate variables: $(join(sort!(collect(keys(env))), ", ")))"))
+    first(values(env))
 end
 
 """Apply a variable-to-term environment to a term."""
@@ -665,7 +698,7 @@ function _instance_from_query_pres(q::CQLQuery, pres::Presentation, opts::CQLOpt
     # type terms that don't match any enumerated tuple.  In this case, fall
     # back to initial_instance which handles missing equations via carrier
     # closure and the theorem prover.
-    try
+    result = try
         saturated_instance(q.dst, pres)
     catch e
         if e isa CQLException && contains(e.msg, "Missing equation")
@@ -676,6 +709,65 @@ function _instance_from_query_pres(q::CQLQuery, pres::Presentation, opts::CQLOpt
         else
             rethrow()
         end
+    end
+
+    # The result must be a valid instance on the target schema: verify every
+    # path equation and observation equation of the target schema on the
+    # result's algebra, rejecting violating queries.
+    if !get_bool(opts, DONT_VALIDATE_UNSAFE)
+        _check_query_result_eqs(q.dst, result)
+    end
+    result
+end
+
+"""Verify a query result instance against the target schema's path and
+observation equations, throwing CQLException on the first violation."""
+function _check_query_result_eqs(dst::CQLSchema, result::CQLInstance)
+    alg = result.algebra
+
+    for (en, eq) in dst.path_eqs
+        haskey(alg.en, en) || continue
+        for x in carrier(alg, en)
+            lhs = eval_schema_term_entity(alg, x, eq.lhs)
+            rhs = eval_schema_term_entity(alg, x, eq.rhs)
+            if lhs != rhs
+                throw(CQLException(
+                    "Query result violates path equation $(eq.lhs) = $(eq.rhs) " *
+                    "on entity $en (witness: $(repr_x(alg, x)))"))
+            end
+        end
+    end
+
+    for (en, eq) in dst.obs_eqs
+        haskey(alg.en, en) || continue
+        for x in carrier(alg, en)
+            ok = if _is_entity_side_schema_term(eq.lhs) && _is_entity_side_schema_term(eq.rhs)
+                # Entity-side terms can appear in observation equations
+                eval_schema_term_entity(alg, x, eq.lhs) ==
+                    eval_schema_term_entity(alg, x, eq.rhs)
+            else
+                lhs = eval_schema_term_type(alg, x, eq.lhs)
+                rhs = eval_schema_term_type(alg, x, eq.rhs)
+                lhs == rhs || _dp_holds(result, lhs, rhs)
+            end
+            ok || throw(CQLException(
+                "Query result violates observation equation $(eq.lhs) = $(eq.rhs) " *
+                "on entity $en (witness: $(repr_x(alg, x)))"))
+        end
+    end
+end
+
+"""Check whether a schema equation side is entity-sorted (a variable or FK path)."""
+function _is_entity_side_schema_term(t::CQLTerm)::Bool
+    t isa CQLVar || t isa CQLFk || t isa CQLGen
+end
+
+"""Apply an instance's decision procedure, treating failures as inequality."""
+function _dp_holds(inst::CQLInstance, lhs::CQLTerm, rhs::CQLTerm)::Bool
+    try
+        inst.dp(Equation(lhs, rhs))
+    catch
+        false
     end
 end
 
@@ -903,32 +995,31 @@ function eval_query_transform(q::CQLQuery, tr::CQLTransform, opts::CQLOptions)
     for (g, (en, src_assignment)) in src_g2t
         # Map each variable's element through the transform
         dst_assignment = Dict{Symbol, Any}()
-        all_mapped = true
         for (v, x) in src_assignment
+            if x isa CQLTerm && !haskey(tr.src.algebra.repr_x, x)
+                # Type-sorted variable value: map skolems through the transform
+                dst_assignment[v] = _apply_transform_subst(tr, x)
+                continue
+            end
             # x is an element of tr.src's algebra; get its term representation
             x_term = repr_x(tr.src.algebra, x)
             # Apply transform substitution
             mapped_term = _apply_transform_subst(tr, x_term)
             # Evaluate in destination algebra
             mapped_elem = _eval_gen_term_in_algebra(tr.dst.algebra, mapped_term)
-            if mapped_elem === nothing
-                all_mapped = false; break
-            end
+            mapped_elem === nothing && throw(CQLException(
+                "Cannot evaluate query on transform: element $x_term of " *
+                "variable $v (entity tuple for $g) has no image in the target instance"))
             dst_assignment[v] = mapped_elem
         end
 
-        if all_mapped
-            tgt_tuples = dst_tuples[en]
-            tgt_idx = _find_tuple_index(tgt_tuples, dst_assignment)
-            if tgt_idx !== nothing
-                tgt_gen = dst_t2g[(en, tgt_idx)]
-                gens[g] = CQLGen(tgt_gen)
-            else
-                gens[g] = CQLGen(g)  # fallback
-            end
-        else
-            gens[g] = CQLGen(g)  # fallback
-        end
+        tgt_tuples = dst_tuples[en]
+        tgt_idx = _find_tuple_index(tgt_tuples, dst_assignment; dp=tr.dst.dp)
+        tgt_idx === nothing && throw(CQLException(
+            "Cannot evaluate query on transform: the image of tuple $g " *
+            "for entity $en does not match any tuple of the target query result"))
+        tgt_gen = dst_t2g[(en, tgt_idx)]
+        gens[g] = CQLGen(tgt_gen)
     end
 
     sks = Dict{Symbol, CQLTerm}()
@@ -1178,7 +1269,12 @@ function eval_query_raw(src::CQLSchema, dst::CQLSchema, raw::QueryExpRaw)
         ens[actual_en_name] = (ctx, where_eqs)
 
         # Build attribute mappings — resolve against target schema with entity context
+        has_star = false
         for (att_name, att_raw_term) in att_raw
+            if att_name == "*" && att_raw_term.head == "__star__"
+                has_star = true
+                continue
+            end
             resolved_att = _resolve_query_att(dst, Symbol(att_name), actual_en_name)
             if att_raw_term.head == "__agg__"
                 atts[resolved_att] = _build_agg_term(var_names, fk_names, att_names,
@@ -1187,6 +1283,12 @@ function eval_query_raw(src::CQLSchema, dst::CQLSchema, raw::QueryExpRaw)
                 atts[resolved_att] = _trans_query_term(var_names, fk_names, att_names,
                     src.typeside.syms, att_raw_term; src_schema=src, from_ctx=ctx)
             end
+        end
+
+        # Expand 'attributes *': one att -> v.att per attribute of the bound
+        # source entity, without overriding explicit mappings.
+        if has_star
+            _expand_query_att_wildcard!(atts, src, dst, ctx, actual_en_name)
         end
 
         # Build FK mappings — resolve against target schema with entity context
@@ -1204,6 +1306,31 @@ function eval_query_raw(src::CQLSchema, dst::CQLSchema, raw::QueryExpRaw)
     q = CQLQuery(src, dst, ens, fks, atts)
     _typecheck_query(q)
     q
+end
+
+"""Expand the 'attributes *' wildcard for a query entity block.
+
+For the single from-variable v : E of the block, adds att -> v.att for every
+attribute att of E in the source schema whose (plain) name resolves to an
+attribute of the block's target entity. Explicit mappings are not overridden."""
+function _expand_query_att_wildcard!(atts::Dict{Symbol, CQLTerm}, src::CQLSchema,
+                                     dst::CQLSchema, ctx::Dict{Symbol,Symbol},
+                                     actual_en_name::Symbol)
+    entity_vars = [(v, en) for (v, en) in ctx if en in src.ens]
+    length(entity_vars) == 1 || throw(CQLException(
+        "'attributes *' in query block for $actual_en_name requires exactly one " *
+        "entity-sorted from-variable, got $(length(entity_vars))"))
+    (v, src_en) = entity_vars[1]
+
+    for (src_att, (att_en, _)) in src.atts
+        att_en == src_en || continue
+        plain = Symbol(_display_name(src_att))
+        resolved = _resolve_query_att(dst, plain, actual_en_name)
+        haskey(dst.atts, resolved) || continue
+        dst.atts[resolved][1] == actual_en_name || continue
+        haskey(atts, resolved) && continue  # explicit mapping wins
+        atts[resolved] = CQLAtt(src_att, CQLVar(v))
+    end
 end
 
 """Resolve a query attribute name against the target schema, using entity context for disambiguation."""
@@ -1479,6 +1606,93 @@ function eval_quotient_query(inst::CQLInstance, raw_query, opts::CQLOptions)
 end
 
 # ============================================================================
+# Distinct: merge observationally-equal rows
+# ============================================================================
+
+"""
+Evaluate `distinct I`: merge observationally-equal rows of an instance.
+
+Per entity, computes the coarsest merge consistent with attributes and
+foreign keys: x and y are merged when all their attribute values are equal
+and all their FK images are already merged, iterated to fixpoint. The
+instance is then rebuilt by adding x = y equations to the presentation
+(via each element's repr) and re-evaluating, following the pattern of the
+quotient/coequalize operations.
+"""
+function eval_distinct_instance(inst::CQLInstance, opts::CQLOptions)::CQLInstance
+    sch = inst.schema
+    alg = inst.algebra
+
+    # Union-find over (entity, element) pairs
+    parent = Dict{Tuple{Symbol,Any}, Tuple{Symbol,Any}}()
+    for en in sch.ens
+        haskey(alg.en, en) || continue
+        for x in carrier(alg, en)
+            parent[(en, x)] = (en, x)
+        end
+    end
+
+    function uf_find(k)
+        while parent[k] != k
+            parent[k] = parent[parent[k]]
+            k = parent[k]
+        end
+        k
+    end
+    uf_union(a, b) = (parent[uf_find(a)] = uf_find(b))
+
+    atts_equal(ax, ay) = ax == ay ||
+        (ax isa CQLTerm && ay isa CQLTerm && _dp_holds(inst, ax, ay))
+
+    changed = true
+    while changed
+        changed = false
+        for en in sch.ens
+            haskey(alg.en, en) || continue
+            xs = collect(carrier(alg, en))
+            atts_en = schema_atts_from(sch, en)
+            fks_en = schema_fks_from(sch, en)
+            for i in eachindex(xs), j in (i+1):length(xs)
+                x, y = xs[i], xs[j]
+                uf_find((en, x)) == uf_find((en, y)) && continue
+                ok = all(atts_equal(eval_att(alg, att, x), eval_att(alg, att, y))
+                         for (att, _) in atts_en)
+                ok && (ok = all(uf_find((tgt, eval_fk(alg, fk, x))) ==
+                                uf_find((tgt, eval_fk(alg, fk, y)))
+                                for (fk, tgt) in fks_en))
+                if ok
+                    uf_union((en, x), (en, y))
+                    changed = true
+                end
+            end
+        end
+    end
+
+    # Collect identification equations between merged elements
+    new_eqs = Set{Equation}()
+    for ((en, x), _) in parent
+        (ren, rx) = uf_find((en, x))
+        if rx != x
+            t1 = repr_x(alg, x)
+            t2 = repr_x(alg, rx)
+            t1 != t2 && push!(new_eqs, Equation(t1, t2))
+        end
+    end
+
+    isempty(new_eqs) && return inst
+
+    # Rebuild the instance with the identification equations added
+    merged_eqs = union(inst.pres.eqs, new_eqs)
+    new_pres = Presentation(inst.pres.gens, inst.pres.sks, merged_eqs)
+
+    col = presentation_to_collage(sch, new_pres)
+    prover = create_prover(col, opts)
+    dp_fn = eq -> prover(Ctx(), eq)
+
+    initial_instance(new_pres, dp_fn, sch)
+end
+
+# ============================================================================
 # Aggregation support
 # ============================================================================
 
@@ -1547,10 +1761,13 @@ function _eval_agg_term(alg::Algebra, outer_assignment::Dict{Symbol, Any},
         end
     end
 
-    result = agg.zero
+    # Ground the zero term with the outer assignment (it may reference outer
+    # variables), the same way ret_term is grounded below.
+    result = _reduce_typeside(ts_rules,
+        _eval_query_term_type(alg, outer_assignment, agg.zero))
 
     if any(isempty, inner_carriers)
-        return _reduce_typeside(ts_rules, result)
+        return result
     end
 
     for combo in Iterators.product(inner_carriers...)

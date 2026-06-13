@@ -57,10 +57,16 @@ end
 # Initial algebra / term model
 # ============================================================================
 
-"""Compute the initial instance (term model) from a presentation."""
+"""Compute the initial instance (term model) from a presentation.
+
+When `require_consistency` is true (the default, matching the
+`require_consistency` option), an instance whose equations force two distinct
+typeside constants to be equal (e.g. `name(x) = Alice` and `name(x) = Bob`)
+is rejected instead of silently merged."""
 function initial_instance(pres::Presentation, dp_fn::Function, sch::CQLSchema;
                           timeout_seconds::Real=30, max_carrier_size::Int=10000,
-                          canonical_fn=nothing)
+                          canonical_fn=nothing,
+                          require_consistency::Bool=true)
     col = presentation_to_collage(sch, pres)
 
     # Close generators under foreign keys
@@ -214,7 +220,34 @@ function initial_instance(pres::Presentation, dp_fn::Function, sch::CQLSchema;
     # Simplify the algebra
     alg = simplify_algebra(alg)
 
+    # Consistency check: after Skolem inlining, a surviving equation between
+    # two fully-constant type terms means the instance forces distinct
+    # constants equal (e.g. name(x) = Alice and name(x) = Bob)
+    if require_consistency
+        for eq in alg.teqs
+            if !_term_contains_sk(eq.lhs) && !_term_contains_sk(eq.rhs)
+                sch.typeside.eq(Dict{Symbol,Symbol}(), eq) && continue
+                throw(CQLException(
+                    "Inconsistent instance: the equations force $(eq.lhs) = $(eq.rhs), " *
+                    "which is not provable in the typeside " *
+                    "(set require_consistency=false to merge anyway)"))
+            end
+        end
+    end
+
     CQLInstance{CQLTerm, TalgGen}(sch, pres, dp_fn, alg)
+end
+
+"""Check whether a type term contains any Skolem (labelled null) or
+unevaluated attribute application."""
+function _term_contains_sk(t::CQLTerm)::Bool
+    if t isa CQLSym
+        any(_term_contains_sk, t.args)
+    else
+        # CQLSk/CQLAtt are non-constant; CQLVar/CQLGen/CQLFk should not appear
+        # in type-algebra equations, treat them as non-constant to be safe
+        true
+    end
 end
 
 """Close carriers under foreign keys to fixed point.
@@ -493,10 +526,48 @@ function saturated_instance(sch::CQLSchema, pres::Presentation)
         ty_map, nf_y_fn, repr_y_dict, Set{Equation}(),
     )
 
-    dp = if isempty(ts_rules)
-        eq -> eq.lhs == eq.rhs
-    else
-        eq -> _reduce_typeside(ts_rules, eq.lhs) == _reduce_typeside(ts_rules, eq.rhs)
+    # Decision procedure: evaluate both sides through the saturated algebra
+    # (the presentation's fk/att facts), not just syntactically. Returns the
+    # carrier element for entity-side terms, a reduced type term for type-side
+    # terms, or nothing when a term can't be evaluated.
+    eval_en = function(t)
+        if t isa CQLGen
+            get(gen_dict, t.gen, nothing)
+        elseif t isa CQLFk
+            x = eval_en(t.arg)
+            x === nothing && return nothing
+            get(get(fk_dict, t.fk, Dict{Symbol,Symbol}()), x, nothing)
+        else
+            nothing
+        end
+    end
+    eval_ty = function(t)
+        if t isa CQLSk
+            nf_y_fn(Left(t.sk))
+        elseif t isa CQLAtt
+            x = eval_en(t.arg)
+            x === nothing && return nothing
+            nf_y_fn(Right((x, t.att)))
+        elseif t isa CQLSym
+            args = CQLTerm[]
+            for a in t.args
+                v = eval_ty(a)
+                v === nothing && return nothing
+                push!(args, v)
+            end
+            _reduce_typeside(ts_rules, CQLSym(t.sym, args))
+        else
+            nothing
+        end
+    end
+    dp = function(eq)
+        l_en = eval_en(eq.lhs)
+        r_en = eval_en(eq.rhs)
+        (l_en !== nothing && r_en !== nothing) && return l_en == r_en
+        l_ty = eval_ty(eq.lhs)
+        r_ty = eval_ty(eq.rhs)
+        (l_ty !== nothing && r_ty !== nothing) && return l_ty == r_ty
+        _reduce_typeside(ts_rules, eq.lhs) == _reduce_typeside(ts_rules, eq.rhs)
     end
     CQLInstance{Symbol, Symbol}(sch, pres, dp, alg)
 end
@@ -838,10 +909,24 @@ function eval_instance_raw(opts::CQLOptions, sch::CQLSchema, raw::InstExpRaw,
     gens = Dict{Symbol,Symbol}(gen_pairs)
     sks = Dict{Symbol,Symbol}(sk_pairs)
 
-    # Merge imported instances' presentations
+    # Merge imported instances' presentations. A name collision with a
+    # different sort is an error rather than a silent overwrite of the
+    # local declaration.
     for imp in imports
-        merge!(gens, imp.pres.gens)
-        merge!(sks, imp.pres.sks)
+        for (g, en) in imp.pres.gens
+            if haskey(gens, g) && gens[g] != en
+                throw(CQLException(
+                    "Imported generator $g : $en conflicts with local declaration $g : $(gens[g])"))
+            end
+            gens[g] = en
+        end
+        for (s, ty) in imp.pres.sks
+            if haskey(sks, s) && sks[s] != ty
+                throw(CQLException(
+                    "Imported skolem $s : $ty conflicts with local declaration $s : $(sks[s])"))
+            end
+            sks[s] = ty
+        end
     end
 
     # Auto-create Skolem constants for unknown leaf terms in equations
@@ -887,7 +972,8 @@ function eval_instance_raw(opts::CQLOptions, sch::CQLSchema, raw::InstExpRaw,
     dp_fn = eq -> prover(Ctx(), eq)
 
     timeout_seconds = get_int(local_opts, TIMEOUT)
-    initial_instance(pres, dp_fn, sch; timeout_seconds=timeout_seconds)
+    initial_instance(pres, dp_fn, sch; timeout_seconds=timeout_seconds,
+                     require_consistency=get_bool(local_opts, REQUIRE_CONSISTENCY))
 end
 
 function _trans_inst_term(sch, gen_names, sk_names, raw::RawTerm;
@@ -1128,12 +1214,18 @@ end
 struct InstanceEval <: InstanceExp
     query::Any  # QueryExp
     instance::InstanceExp
+    options::Vector{Tuple{String,String}}
 end
+
+InstanceEval(query, instance) = InstanceEval(query, instance, Tuple{String,String}[])
 
 struct InstanceCoproduct <: InstanceExp
     instances::Vector{InstanceExp}
     schema::SchemaExp
+    options::Vector{Tuple{String,String}}
 end
+
+InstanceCoproduct(instances, schema) = InstanceCoproduct(instances, schema, Tuple{String,String}[])
 
 struct InstancePivot <: InstanceExp
     instance::InstanceExp
@@ -1146,11 +1238,14 @@ struct InstanceRandom <: InstanceExp
     options::Vector{Tuple{String,String}}
 end
 
-"""Coeval instance: coeval Q I"""
+"""Coeval instance: coeval Q I [{ options }]"""
 struct InstanceCoeval <: InstanceExp
     query::Any
     instance::InstanceExp
+    options::Vector{Tuple{String,String}}
 end
+
+InstanceCoeval(query, instance) = InstanceCoeval(query, instance, Tuple{String,String}[])
 
 """Import from CSV: import_csv "path" : schema"""
 struct InstanceImportCsv <: InstanceExp
@@ -1171,11 +1266,14 @@ struct InstanceDistinct <: InstanceExp
     instance::InstanceExp
 end
 
-"""Coequalize transforms: coequalize t1 t2"""
+"""Coequalize transforms: coequalize t1 t2 [{ options }]"""
 struct InstanceCoequalize <: InstanceExp
     t1::Any  # TransformExp (defined later in include order)
     t2::Any  # TransformExp
+    options::Vector{Tuple{String,String}}
 end
+
+InstanceCoequalize(t1, t2) = InstanceCoequalize(t1, t2, Tuple{String,String}[])
 
 """Quotient query: quotient_query instance { entity blocks... }"""
 struct InstanceQuotientQuery <: InstanceExp

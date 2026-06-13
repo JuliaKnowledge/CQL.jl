@@ -58,6 +58,11 @@ end
 
 """Compose two transforms."""
 function compose_transform(f::CQLTransform, g::CQLTransform)
+    f.dst === g.src ||
+        (f.dst.schema == g.src.schema && f.dst.pres.gens == g.src.pres.gens &&
+         f.dst.pres.sks == g.src.pres.sks) ||
+        throw(CQLException(
+            "Cannot compose transforms: destination of first does not match source of second"))
     g_mor = transform_to_morphism(g)
     new_gens = Dict(k => translate_entity_term(g_mor, v) for (k, v) in f.gens)
     new_sks = Dict(k => translate_term(g_mor, v) for (k, v) in f.sks)
@@ -125,12 +130,18 @@ end
 struct TransformEval <: TransformExp
     query::Any  # QueryExp (defined later)
     transform::TransformExp
+    options::Vector{Tuple{String,String}}
 end
+
+TransformEval(query, transform) = TransformEval(query, transform, Tuple{String,String}[])
 
 struct TransformCoeval <: TransformExp
     query::Any  # QueryExp (defined later)
     transform::TransformExp
+    options::Vector{Tuple{String,String}}
 end
+
+TransformCoeval(query, transform) = TransformCoeval(query, transform, Tuple{String,String}[])
 
 """Counit of query adjunction: counit_query Q I [{ options }]"""
 struct TransformCounitQuery <: TransformExp

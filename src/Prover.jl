@@ -37,7 +37,10 @@ whether the equation holds in the given context.
 function create_prover(col::Collage, opts::CQLOptions)
     p = prover_name_from_options(opts)
 
-    if p == PROVER_FREE
+    if p == PROVER_FAIL
+        return (ctx::Ctx, eq::Equation) -> throw(CQLException(
+            "Prover 'fail' was asked to decide: $eq"))
+    elseif p == PROVER_FREE
         return free_prover(col)
     elseif p == PROVER_CONGRUENCE
         prover, _ = congruence_prover(col)
@@ -69,7 +72,11 @@ function create_prover(col::Collage, opts::CQLOptions)
             l == r
         end
     elseif p == PROVER_AUTO
-        if isempty(col.ceqs) || eqs_are_ground(col)
+        if isempty(col.ceqs)
+            # No equations: syntactic equality is exact and handles variables
+            return free_prover(col)
+        end
+        if eqs_are_ground(col)
             try
                 prover, _ = congruence_prover(col)
                 return prover

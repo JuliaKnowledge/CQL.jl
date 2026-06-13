@@ -112,12 +112,15 @@ end
 """Evaluate a raw mapping."""
 function eval_mapping_raw(src::CQLSchema, dst::CQLSchema, raw::MappingExpRaw,
                           imports::Vector{CQLMapping}=CQLMapping[])
+    # Local declarations shadow imported ones (imports only fill gaps)
     ens = Dict{Symbol,Symbol}()
     for (s, t) in raw.ens
         ens[Symbol(s)] = Symbol(t)
     end
     for imp in imports
-        merge!(ens, imp.ens)
+        for (k, v) in imp.ens
+            get!(ens, k, v)
+        end
     end
 
     dst_ens = collect(dst.ens)
@@ -136,7 +139,9 @@ function eval_mapping_raw(src::CQLSchema, dst::CQLSchema, raw::MappingExpRaw,
         end
     end
     for imp in imports
-        merge!(fks, imp.fks)
+        for (k, v) in imp.fks
+            get!(fks, k, v)
+        end
     end
 
     atts = Dict{Symbol,CQLTerm}()
@@ -163,7 +168,9 @@ function eval_mapping_raw(src::CQLSchema, dst::CQLSchema, raw::MappingExpRaw,
         end
     end
     for imp in imports
-        merge!(atts, imp.atts)
+        for (k, v) in imp.atts
+            get!(atts, k, v)
+        end
     end
 
     CQLMapping(src, dst, ens, fks, atts)

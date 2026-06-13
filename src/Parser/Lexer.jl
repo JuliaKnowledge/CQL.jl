@@ -71,25 +71,31 @@ function skip_ws!(ps::ParseState)
         elseif c == '/' && np <= ncodeunits(ps.source) && ps.source[np] == '*'
             # Block comment /* */
             advance!(ps); advance!(ps)
+            closed = false
             while !at_end(ps)
                 nc = nextind(ps.source, ps.pos)
                 if peek_char(ps) == '*' && nc <= ncodeunits(ps.source) && ps.source[nc] == '/'
                     advance!(ps); advance!(ps)
+                    closed = true
                     break
                 end
                 advance!(ps)
             end
+            closed || parse_error(ps, "Unterminated block comment /* */")
         elseif c == '(' && np <= ncodeunits(ps.source) && ps.source[np] == '*'
             # Block comment (* *)
             advance!(ps); advance!(ps)
+            closed = false
             while !at_end(ps)
                 nc = nextind(ps.source, ps.pos)
                 if peek_char(ps) == '*' && nc <= ncodeunits(ps.source) && ps.source[nc] == ')'
                     advance!(ps); advance!(ps)
+                    closed = true
                     break
                 end
                 advance!(ps)
             end
+            closed || parse_error(ps, "Unterminated block comment (* *)")
         elseif c == '#'
             # Hash line comment (Java CQL style)
             while !at_end(ps) && peek_char(ps) != '\n'
@@ -169,24 +175,32 @@ function read_word!(ps::ParseState)::String
     ps.source[start:prevind(ps.source, ps.pos)]
 end
 
+"""Byte-wise match of `s` at the current position (UTF-8 safe: never slices
+mid-character). Returns true if `s` matches and is not a prefix of a longer
+identifier token."""
+function _match_at(ps::ParseState, s::String)::Bool
+    cu = codeunits(ps.source)
+    scu = codeunits(s)
+    slen = length(scu)
+    slen == 0 && return true
+    ps.pos + slen - 1 > length(cu) && return false
+    for i in 1:slen
+        cu[ps.pos + i - 1] == scu[i] || return false
+    end
+    # Check that the match isn't a prefix of a longer identifier
+    next_pos = ps.pos + slen
+    if is_id_char(s[end]) && next_pos <= length(cu) && is_id_char(ps.source[next_pos])
+        return false
+    end
+    true
+end
+
 """Match a specific constant string (keywords are ASCII, so sizeof == length)."""
 function expect!(ps::ParseState, s::String)
     skip_ws!(ps)
-    slen = sizeof(s)  # byte length (keywords are ASCII)
-    if ps.pos + slen - 1 > ncodeunits(ps.source)
-        backtrack_error()
-    end
-    actual = ps.source[ps.pos:ps.pos+slen-1]
-    # Check that the match isn't a prefix of a longer identifier
-    if actual == s
-        next_pos = ps.pos + slen
-        if slen > 0 && is_id_char(s[end]) && next_pos <= ncodeunits(ps.source) && is_id_char(ps.source[next_pos])
-            backtrack_error()
-        end
-        ps.pos += slen
-        if slen > 0
-            ps.col += length(s)
-        end
+    if _match_at(ps, s)
+        ps.pos += sizeof(s)
+        ps.col += length(s)
         skip_ws!(ps)
         return s
     end
@@ -196,17 +210,8 @@ end
 """Try to match a constant string; return true if matched."""
 function try_expect!(ps::ParseState, s::String)::Bool
     skip_ws!(ps)
-    slen = sizeof(s)
-    if ps.pos + slen - 1 > ncodeunits(ps.source)
-        return false
-    end
-    actual = ps.source[ps.pos:ps.pos+slen-1]
-    if actual == s
-        next_pos = ps.pos + slen
-        if slen > 0 && is_id_char(s[end]) && next_pos <= ncodeunits(ps.source) && is_id_char(ps.source[next_pos])
-            return false
-        end
-        ps.pos += slen
+    if _match_at(ps, s)
+        ps.pos += sizeof(s)
         ps.col += length(s)
         skip_ws!(ps)
         return true
@@ -217,19 +222,7 @@ end
 """Check if the next token matches, without consuming."""
 function lookahead(ps::ParseState, s::String)::Bool
     skip_ws!(ps)
-    slen = sizeof(s)
-    if ps.pos + slen - 1 > ncodeunits(ps.source)
-        return false
-    end
-    actual = ps.source[ps.pos:ps.pos+slen-1]
-    if actual == s
-        next_pos = ps.pos + slen
-        if slen > 0 && is_id_char(s[end]) && next_pos <= ncodeunits(ps.source) && is_id_char(ps.source[next_pos])
-            return false
-        end
-        return true
-    end
-    false
+    _match_at(ps, s)
 end
 
 """Raise a parse error with position info."""
@@ -253,12 +246,16 @@ end
 """Parse a quoted string literal."""
 function read_string!(ps::ParseState)::String
     skip_ws!(ps)
-    expect!(ps, "\"")
+    # Consume the opening quote manually: expect! would skip whitespace and
+    # comments *inside* the literal after matching it
+    peek_char(ps) == '"' || parse_error(ps, "Expected string literal")
+    advance!(ps)
     buf = IOBuffer()
     while !at_end(ps) && peek_char(ps) != '"'
         c = advance!(ps)
         if c == '\\'
             nc = advance!(ps)
+            nc === nothing && parse_error(ps, "Unterminated string")
             if nc == 'n'; write(buf, '\n')
             elseif nc == 't'; write(buf, '\t')
             elseif nc == '"'; write(buf, '"')
@@ -281,8 +278,11 @@ function read_int!(ps::ParseState)::Int
     if peek_char(ps) == '-'
         advance!(ps)
     end
+    saw_digit = false
     while !at_end(ps) && isdigit(peek_char(ps))
         advance!(ps)
+        saw_digit = true
     end
+    saw_digit || parse_error(ps, "Expected integer")
     parse(Int, ps.source[start:prevind(ps.source, ps.pos)])
 end

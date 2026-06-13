@@ -25,21 +25,21 @@ function parse_schema_exp!(ps::ParseState)::SchemaExp
     end
 
     # schemaOf instance → extract schema from an instance
-    if lookahead(ps, "schemaOf") && !_is_followed_by_eq_schema(ps, "schemaOf")
+    if lookahead(ps, "schemaOf") && !is_followed_by_eq(ps, "schemaOf")
         expect!(ps, "schemaOf")
         inst = parse_instance_exp!(ps)
         return SchemaOf(inst)
     end
 
     # pivot instance → schema
-    if lookahead(ps, "pivot") && !_is_followed_by_eq_schema(ps, "pivot")
+    if lookahead(ps, "pivot") && !is_followed_by_eq(ps, "pivot")
         expect!(ps, "pivot")
         i = parse_instance_exp!(ps)
         return SchemaPivot(i)
     end
 
     # import_jdbc_all "conn" { options ... } → schema (not supported but parse it)
-    if lookahead(ps, "import_jdbc_all") && !_is_followed_by_eq_schema(ps, "import_jdbc_all")
+    if lookahead(ps, "import_jdbc_all") && !is_followed_by_eq(ps, "import_jdbc_all")
         expect!(ps, "import_jdbc_all")
         conn = read_word!(ps)
         # Parse optional brace block with options
@@ -74,7 +74,7 @@ function parse_schema_exp!(ps::ParseState)::SchemaExp
     end
 
     # front constraints index → schema
-    if lookahead(ps, "front") && !_is_followed_by_eq_schema(ps, "front")
+    if lookahead(ps, "front") && !is_followed_by_eq(ps, "front")
         expect!(ps, "front")
         cname = read_identifier!(ps)
         idx = read_int!(ps)
@@ -82,14 +82,14 @@ function parse_schema_exp!(ps::ParseState)::SchemaExp
     end
 
     # spanify schema → schema
-    if lookahead(ps, "spanify") && !_is_followed_by_eq_schema(ps, "spanify")
+    if lookahead(ps, "spanify") && !is_followed_by_eq(ps, "spanify")
         expect!(ps, "spanify")
         sch = parse_schema_exp!(ps)
         return SchemaSpanify(sch)
     end
 
     # prefix schema "str" → schema
-    if lookahead(ps, "prefix") && !_is_followed_by_eq_schema(ps, "prefix")
+    if lookahead(ps, "prefix") && !is_followed_by_eq(ps, "prefix")
         expect!(ps, "prefix")
         sch = parse_schema_exp!(ps)
         prefix_str = read_string!(ps)
@@ -97,28 +97,28 @@ function parse_schema_exp!(ps::ParseState)::SchemaExp
     end
 
     # dom_q query → source schema of query
-    if lookahead(ps, "dom_q") && !_is_followed_by_eq_schema(ps, "dom_q")
+    if lookahead(ps, "dom_q") && !is_followed_by_eq(ps, "dom_q")
         expect!(ps, "dom_q")
         q = parse_query_exp!(ps)
         return SchemaDomQ(q)
     end
 
     # cod_q query → target schema of query
-    if lookahead(ps, "cod_q") && !_is_followed_by_eq_schema(ps, "cod_q")
+    if lookahead(ps, "cod_q") && !is_followed_by_eq(ps, "cod_q")
         expect!(ps, "cod_q")
         q = parse_query_exp!(ps)
         return SchemaCodQ(q)
     end
 
     # dom_m mapping → source schema of mapping
-    if lookahead(ps, "dom_m") && !_is_followed_by_eq_schema(ps, "dom_m")
+    if lookahead(ps, "dom_m") && !is_followed_by_eq(ps, "dom_m")
         expect!(ps, "dom_m")
         m = parse_mapping_exp!(ps)
         return SchemaDomM(m)
     end
 
     # cod_m mapping → target schema of mapping
-    if lookahead(ps, "cod_m") && !_is_followed_by_eq_schema(ps, "cod_m")
+    if lookahead(ps, "cod_m") && !is_followed_by_eq(ps, "cod_m")
         expect!(ps, "cod_m")
         m = parse_mapping_exp!(ps)
         return SchemaCodM(m)
@@ -131,21 +131,6 @@ function parse_schema_exp!(ps::ParseState)::SchemaExp
     # Variable reference
     name = read_identifier!(ps)
     SchemaVar(name)
-end
-
-"""Check if a word is followed by '=' (variable assignment, not keyword)."""
-function _is_followed_by_eq_schema(ps::ParseState, word::String)::Bool
-    saved = save_pos(ps)
-    try
-        expect!(ps, word)
-        skip_ws!(ps)
-        result = !at_end(ps) && peek_char(ps) == '='
-        restore_pos!(ps, saved)
-        return result
-    catch
-        restore_pos!(ps, saved)
-        return false
-    end
 end
 
 """Parse a raw schema: literal : typeside { entities ... foreign_keys ... attributes ... }
@@ -295,11 +280,14 @@ function _parse_obs_eq!(ps::ParseState)::Tuple{String, Union{Nothing,String}, Ra
     ("_x", nothing, lhs_wrapped, rhs_wrapped)
 end
 
-"""Append an implicit variable at the deepest position of a term chain."""
+"""Append an implicit variable at the deepest position of every argument chain.
+
+Multi-argument function symbols (e.g. `full = concat(first, last)`) get the
+variable appended to each argument, preserving all arguments."""
 function _append_implicit_var(t::RawTerm, var_name::String)::RawTerm
     if isempty(t.args)
         RawTerm(t.head, [RawTerm(var_name, RawTerm[])])
     else
-        RawTerm(t.head, [_append_implicit_var(t.args[1], var_name)])
+        RawTerm(t.head, [_append_implicit_var(a, var_name) for a in t.args])
     end
 end
