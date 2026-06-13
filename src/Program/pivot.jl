@@ -403,20 +403,18 @@ function _pivot_mapping(inst::CQLInstance)::CQLMapping
         end
     end
 
-    # Map each qualified FK to identity path through the original FK
+    # Map each qualified FK to identity path through the original FK.
+    # qfk = Symbol(src_elem, :__, fk_name) (see _pivot_schema), so strip the
+    # known source-element prefix rather than splitting on "__" (which would
+    # mis-split element or FK names that themselves contain "__").
     for (qfk, (src_elem, tgt_elem)) in pivot_sch.fks
-        # qfk = elem__fk_name, extract the original fk_name
-        s = string(qfk)
-        parts = split(s, "__")
-        orig_fk = Symbol(parts[end])
+        orig_fk = _strip_entity_prefix(qfk, src_elem)
         fks_map[qfk] = CQLFk(orig_fk, CQLVar(:_unit))
     end
 
     # Map each qualified att to the original attribute
     for (qatt, (src_elem, tgt_ty)) in pivot_sch.atts
-        s = string(qatt)
-        parts = split(s, "__")
-        orig_att = Symbol(parts[end])
+        orig_att = _strip_entity_prefix(qatt, src_elem)
         atts_map[qatt] = CQLAtt(orig_att, CQLVar(:_unit))
     end
 

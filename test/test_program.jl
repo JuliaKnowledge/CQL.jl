@@ -155,15 +155,10 @@ using CQL
 
         instance P = pi F I
         """
-        err = try
-            run_program(pi_instance_src)
-            nothing
-        catch e
-            e
-        end
-        @test err isa CQLException
-        @test occursin("pi instances for non-identity mappings are not yet supported",
-                       sprint(showerror, err))
+        # pi along non-identity mappings is now implemented: the renaming
+        # transports the single Person row onto PersonT
+        env_pi = run_program(pi_instance_src)
+        @test length(carrier(env_pi.P.algebra, :PersonT)) == 1
 
         pi_transform_src = """
         typeside T = literal {
@@ -194,14 +189,9 @@ using CQL
         transform Tid = identity I
         transform PT = pi F Tid
         """
-        err = try
-            run_program(pi_transform_src)
-            nothing
-        catch e
-            e
-        end
-        @test err isa CQLException
-        @test occursin("pi transforms for non-identity mappings are not yet supported",
-                       sprint(showerror, err))
+        # pi on transforms is now implemented: pi of the identity transform
+        # is the identity on pi of the instance
+        env_pt = run_program(pi_transform_src)
+        @test all(img == CQLGen(g) for (g, img) in env_pt.PT.gens)
     end
 end

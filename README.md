@@ -22,9 +22,9 @@ A Julia implementation of the **Categorical Query Language** (CQL) — a data in
 - `pivot` is currently supported for **schemas** and **mappings**, but not for
   materializing a pivoted **instance** directly. Use `pivot I` to derive a
   schema or mapping, then populate the corresponding literal instance manually.
-- `pi` / `pi_transform` currently support only **identity mappings**. A
-  non-identity mapping currently raises an explicit runtime error instead of
-  silently producing an incorrect result.
+- `pi` (right adjoint to delta) is computed as a limit over the comma
+  category; it requires the relevant hom-sets of the target category to be
+  finite and raises an explicit error otherwise.
 - `rext` currently supports attribute-bearing targets only when the left query
   is essentially the identity query. Non-identity `Q₁` with attributes on the
   target of `Q₂` raises an explicit runtime error.

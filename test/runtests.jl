@@ -23,4 +23,12 @@ using CQL
     include("test_integration.jl")
     include("test_schema_colimit.jl")
     include("test_catlab_interop.jl")
+    include("test_review_fixes_provers.jl")
+    include("test_review_fixes_constraints.jl")
+    include("test_review_fixes_core.jl")
+    include("test_review_fixes_delta.jl")
+    include("test_review_fixes_query.jl")
+    include("test_review_fixes_colimit_names.jl")
+    include("test_review_fixes_pi.jl")
+    include("test_semantic_interop.jl")
 end

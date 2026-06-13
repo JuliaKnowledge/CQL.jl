@@ -19,23 +19,318 @@ end
 
 """Evaluate pi instance: right adjoint to delta along a mapping.
 
+For a mapping F : S -> T and an S-instance I, the carrier of Π_F(I) at a
+T-entity d is the limit over the comma category (d ↓ F): an element is a
+family assigning to each pair (c, p) — c an S-entity, p : d -> F(c) an arrow
+of T modulo its path equations — an element of I(c), naturally in S's foreign
+keys. T's foreign keys act by precomposition; a T-attribute that factors
+through F evaluates via the factorization, otherwise it becomes a labelled
+null. Requires the relevant hom-sets of T to be finite (throws otherwise).
+
 For identity mappings, pi(id, I) = I."""
 function _eval_pi_instance(m::CQLMapping, inst::CQLInstance, opts::CQLOptions)::CQLInstance
     if _is_identity_mapping(m)
         return inst
     end
-    throw(CQLException("pi instances for non-identity mappings are not yet supported"))
+    _pi_compute(m, inst).result
+end
+
+"""Compute Π_F(I) along with the limit data needed to define Π on transforms:
+the comma-category objects, the limit families and their indices, the
+generator naming, and the attribute value assigned to each (entity, family,
+attribute) triple. The comma category depends only on the mapping, so two
+instances over the same mapping share comma objects in identical order."""
+function _pi_compute(m::CQLMapping, inst::CQLInstance)
+    S = m.src
+    T = m.dst
+    alg = inst.algebra
+
+    # Arrows d -> e of T as entity-side terms over CQLVar(:_unit), deduped
+    # modulo T's path equations. arrows[d][e] :: Vector{CQLTerm}.
+    arrows = Dict{Symbol, Dict{Symbol, Vector{CQLTerm}}}()
+    for d in T.ens
+        arrows[d] = _enumerate_arrows(T, d)
+    end
+    arrow_eq = (d, p1, p2) -> p1 == p2 || T.eq(d, Equation(p1, p2))
+    # Canonical index of an arrow p : d -> e among arrows[d][e]
+    function arrow_index(d::Symbol, e::Symbol, p::CQLTerm)::Int
+        for (i, q) in enumerate(get(arrows[d], e, CQLTerm[]))
+            arrow_eq(d, p, q) && return i
+        end
+        throw(CQLException("pi: arrow enumeration incomplete for $d -> $e"))
+    end
+
+    # Comma category objects for each T-entity d: (c, p : d -> F(c)),
+    # canonically ordered for deterministic output
+    comma = Dict{Symbol, Vector{Tuple{Symbol, CQLTerm}}}()
+    for d in T.ens
+        objs = Tuple{Symbol, CQLTerm}[]
+        for c in sort(collect(S.ens))
+            fc = m.ens[c]
+            for p in get(arrows[d], fc, CQLTerm[])
+                push!(objs, (c, p))
+            end
+        end
+        sort!(objs; by=o -> (string(o[1]), string(o[2])))
+        comma[d] = objs
+    end
+    # Index lookup for comma objects modulo arrow equality
+    function comma_index(d::Symbol, c::Symbol, p::CQLTerm)::Int
+        for (i, (c2, p2)) in enumerate(comma[d])
+            c2 == c && arrow_eq(d, p, p2) && return i
+        end
+        throw(CQLException("pi: comma object lookup failed at $d for $c"))
+    end
+
+    # Naturality constraints per T-entity d: (i, q, j) requires
+    # eval_fk(alg, q, x_i) == x_j for S-fk q
+    constraints = Dict{Symbol, Vector{Tuple{Int, Symbol, Int}}}()
+    for d in T.ens
+        cs = Tuple{Int, Symbol, Int}[]
+        for (i, (c, p)) in enumerate(comma[d])
+            for (q, (qsrc, qtgt)) in S.fks
+                qsrc == c || continue
+                composite = subst_term(m.fks[q], p)  # F(q)∘p : d -> F(qtgt)
+                j = comma_index(d, qtgt, composite)
+                push!(cs, (i, q, j))
+            end
+        end
+        constraints[d] = cs
+    end
+
+    # Enumerate limit families per T-entity by backtracking over comma objects
+    families = Dict{Symbol, Vector{Vector{Any}}}()
+    family_index = Dict{Symbol, Dict{Vector{Any}, Int}}()
+    max_families = 100_000
+    for d in T.ens
+        objs = comma[d]
+        cs = constraints[d]
+        carriers = [sort(collect(carrier(alg, c)); by=string) for (c, _) in objs]
+        found = Vector{Vector{Any}}()
+        assignment = Vector{Any}(undef, length(objs))
+        function assign!(idx::Int)
+            if idx > length(objs)
+                push!(found, copy(assignment))
+                length(found) > max_families && throw(CQLException(
+                    "pi: more than $max_families limit elements at $d"))
+                return
+            end
+            for x in carriers[idx]
+                assignment[idx] = x
+                ok = all(cs) do (i, q, j)
+                    (i <= idx && j <= idx) || return true
+                    eval_fk(alg, q, assignment[i]) == assignment[j]
+                end
+                ok && assign!(idx + 1)
+            end
+        end
+        assign!(1)
+        # An entity with NO comma objects has exactly one (empty) family
+        families[d] = isempty(objs) ? [Any[]] : found
+        family_index[d] = Dict{Vector{Any}, Int}(f => i for (i, f) in enumerate(families[d]))
+    end
+
+    # Assemble the result as a saturated presentation
+    gens = Dict{Symbol, Symbol}()
+    sks = Dict{Symbol, Symbol}()
+    eqs = Set{Equation}()
+    gen_name = Dict{Tuple{Symbol, Int}, Symbol}()
+    att_values = Dict{Tuple{Symbol, Int, Symbol}, CQLTerm}()
+    for d in sort(collect(T.ens))
+        for i in eachindex(families[d])
+            g = Symbol("pi_", d, "_", i)
+            gens[g] = d
+            gen_name[(d, i)] = g
+        end
+    end
+
+    # T foreign keys act by precomposition
+    for (g_fk, (d, d2)) in T.fks
+        for (i, fam) in enumerate(families[d])
+            image = Vector{Any}(undef, length(comma[d2]))
+            for (k, (c2, p2)) in enumerate(comma[d2])
+                composite = subst_term(p2, CQLFk(g_fk, CQLVar(:_unit)))  # p2∘g : d -> F(c2)
+                image[k] = fam[comma_index(d, c2, composite)]
+            end
+            haskey(family_index[d2], image) || throw(CQLException(
+                "pi: image family under $g_fk is not a limit element"))
+            push!(eqs, Equation(CQLFk(g_fk, CQLGen(gen_name[(d, i)])),
+                                CQLGen(gen_name[(d2, family_index[d2][image])])))
+        end
+    end
+
+    # T attributes: evaluate through a factorization att ≃ F(att_c)∘p when one
+    # exists; otherwise emit a fresh labelled null per element
+    for (att, (d, ty)) in T.atts
+        att_term = CQLAtt(att, CQLVar(:_unit))
+        factorizations = Tuple{Int, Symbol}[]  # (comma index, S-attribute)
+        for (i, (c, p)) in enumerate(comma[d])
+            for (att_c, (asrc, aty)) in S.atts
+                asrc == c || continue
+                aty == ty || continue
+                composite = subst_term(m.atts[att_c], p)
+                if T.eq(d, Equation(att_term, composite))
+                    push!(factorizations, (i, att_c))
+                end
+            end
+        end
+        for (i, fam) in enumerate(families[d])
+            g = gen_name[(d, i)]
+            if isempty(factorizations)
+                sk = Symbol("pi_sk_", d, "_", i, "_", att)
+                sks[sk] = ty
+                att_values[(d, i, att)] = CQLSk(sk)
+                push!(eqs, Equation(CQLAtt(att, CQLGen(g)), CQLSk(sk)))
+            else
+                vals = [eval_att(alg, att_c, fam[ci]) for (ci, att_c) in factorizations]
+                for v in vals[2:end]
+                    (v == vals[1] || inst.dp(Equation(vals[1], v))) || throw(CQLException(
+                        "pi: attribute $att has disagreeing factorizations at $g"))
+                end
+                val = vals[1]
+                _declare_value_sks!(sks, val, ty, inst)
+                att_values[(d, i, att)] = val
+                push!(eqs, Equation(CQLAtt(att, CQLGen(g)), val))
+            end
+        end
+    end
+
+    result = saturated_instance(T, Presentation(gens, sks, eqs))
+    (result=result, comma=comma, families=families, family_index=family_index,
+     gen_name=gen_name, att_values=att_values)
+end
+
+"""Declare any Skolems occurring in an attribute value in the pi result's
+presentation, taking types from the source instance where known."""
+function _declare_value_sks!(sks::Dict{Symbol, Symbol}, val::CQLTerm, ty::Symbol,
+                             inst::CQLInstance)
+    found = Set{Symbol}()
+    _collect_sks!(val, found)
+    for sk in found
+        if haskey(inst.pres.sks, sk)
+            sks[sk] = inst.pres.sks[sk]
+        elseif val isa CQLSk && val.sk == sk
+            sks[sk] = ty
+        else
+            throw(CQLException("pi: cannot determine the type of labelled null $sk"))
+        end
+    end
+end
+
+"""Enumerate the arrows of T's category out of entity d up to provable path
+equality. Returns a Dict target_entity -> arrows (entity-side terms over
+CQLVar(:_unit)). Throws when enumeration does not stabilize (infinite or
+too-large hom-sets)."""
+function _enumerate_arrows(T::CQLSchema, d::Symbol;
+                           max_len::Int=12, max_arrows::Int=64)::Dict{Symbol, Vector{CQLTerm}}
+    result = Dict{Symbol, Vector{CQLTerm}}(d => CQLTerm[CQLVar(:_unit)])
+    frontier = Tuple{Symbol, CQLTerm}[(d, CQLVar(:_unit))]
+    for _ in 1:max_len
+        isempty(frontier) && return result
+        next_frontier = Tuple{Symbol, CQLTerm}[]
+        for (e, p) in frontier
+            for (g, (gsrc, gtgt)) in T.fks
+                gsrc == e || continue
+                q = CQLFk(g, p)
+                known = get!(Vector{CQLTerm}, result, gtgt)
+                if !any(r -> r == q || T.eq(d, Equation(q, r)), known)
+                    length(known) >= max_arrows && throw(CQLException(
+                        "pi: more than $max_arrows arrows $d -> $gtgt; target category too large"))
+                    push!(known, q)
+                    push!(next_frontier, (gtgt, q))
+                end
+            end
+        end
+        frontier = next_frontier
+    end
+    isempty(frontier) || throw(CQLException(
+        "pi: arrow enumeration from $d did not stabilize within $max_len steps " *
+        "(the target category may be infinite)"))
+    result
 end
 
 """Evaluate pi transform: right adjoint to delta along a mapping on transforms.
 
-For identity mappings, pi(id, T) = T."""
+For h : I -> J over the source schema, Π_F(h) : Π_F(I) -> Π_F(J) maps each
+limit family componentwise through h: the family {x_(c,p)} goes to
+{h(x_(c,p))}, which is a limit family of Π_F(J) because h commutes with the
+source schema's foreign keys. Labelled nulls map to the value observed at the
+image family. For identity mappings, pi(id, h) = h."""
 function _eval_pi_transform(m::CQLMapping, t::CQLTransform, opts::CQLOptions)::CQLTransform
     if _is_identity_mapping(m)
         return t
     end
-    throw(CQLException("pi transforms for non-identity mappings are not yet supported"))
+    T = m.dst
+    pI = _pi_compute(m, t.src)
+    pJ = _pi_compute(m, t.dst)
+
+    # Map each Π(I) family elementwise through h and locate the resulting
+    # Π(J) family (comma objects are identical and identically ordered on
+    # both sides, since they depend only on the mapping)
+    gens = Dict{Symbol, CQLTerm}()
+    img_index = Dict{Tuple{Symbol, Int}, Int}()
+    for d in T.ens
+        for (i, fam) in enumerate(pI.families[d])
+            image = Any[_pi_transform_element(t, x) for x in fam]
+            j = get(pJ.family_index[d], image, nothing)
+            j === nothing && throw(CQLException(
+                "pi transform: image of family $(pI.gen_name[(d, i)]) is not a limit " *
+                "element (is the transform natural?)"))
+            img_index[(d, i)] = j
+            gens[pI.gen_name[(d, i)]] = CQLGen(pJ.gen_name[(d, j)])
+        end
+    end
+
+    # Labelled nulls of Π(I) map to the value observed at the image family.
+    # This covers both the pi-created nulls (non-factoring attributes) and
+    # I-nulls inherited through factored attribute values.
+    sks = Dict{Symbol, CQLTerm}()
+    for ((d, i, att), val) in pI.att_values
+        if val isa CQLSk && haskey(pI.result.pres.sks, val.sk) && !haskey(sks, val.sk)
+            sks[val.sk] = pJ.att_values[(d, img_index[(d, i)], att)]
+        end
+    end
+    # Any remaining declared null must be mappable through h's skolem action
+    for (s, _) in pI.result.pres.sks
+        haskey(sks, s) && continue
+        v = get(t.sks, s, nothing)
+        if v isa CQLSk && haskey(pJ.result.pres.sks, v.sk)
+            sks[s] = v
+        elseif v !== nothing && !_term_contains_sk(v)
+            sks[s] = v  # fully-constant value is valid in any instance
+        else
+            throw(CQLException("pi transform: cannot map labelled null $s"))
+        end
+    end
+
+    CQLTransform(pI.result, pJ.result, gens, sks)
 end
+
+"""Map a carrier element of a transform's source instance to the
+corresponding element of its target instance."""
+function _pi_transform_element(t::CQLTransform, x)
+    x_term = repr_x(t.src.algebra, x)
+    mapped = _apply_transform_subst(t, x_term)
+    y = _eval_gen_term_in_algebra(t.dst.algebra, mapped)
+    y === nothing && throw(CQLException(
+        "pi transform: cannot evaluate image of element $x (term $mapped)"))
+    y
+end
+
+"""Collect the Skolem names occurring in a term."""
+function _collect_sks!(t::CQLTerm, out::Set{Symbol})
+    if t isa CQLSk
+        push!(out, t.sk)
+    elseif t isa CQLFk || t isa CQLAtt
+        _collect_sks!(t.arg, out)
+    elseif t isa CQLSym
+        for a in t.args
+            _collect_sks!(a, out)
+        end
+    end
+    nothing
+end
+
 
 # ============================================================================
 # Frozen instance/transform
@@ -992,33 +1287,40 @@ function _eval_rext(q1::CQLQuery, q2::CQLQuery, opts::CQLOptions)::CQLQuery
     # For now, handle identity-like cases where Q1 is identity
     # (general case requires EvalTransform-like attribute composition)
     if !isempty(q2.dst.atts) && _is_identity_mapping_query(q1)
-        # For identity Q1: frozen gens map 1-to-1 to eval gens
-        # Build mapping from frozen gen name to rext var name
+        # For identity Q1: frozen gens map 1-to-1 to eval gens.
+        # Each eval generator's tuple assigns the (single) from-variable of
+        # identity Q1 to a frozen-instance element; the frozen generator whose
+        # element matches that value corresponds to the eval generator.
+        frozen_to_rext_cache = Dict{Symbol, Dict{Symbol, Symbol}}()
         for (att_name, (att_en, att_ty)) in q2.dst.atts
             att_term = q2.atts[att_name]
             rename = entity_data[att_en].rename
             frozen_c = entity_data[att_en].frozen
-            eval_inst = entity_data[att_en].eval_inst
 
-            # Build frozen gen → rext var mapping
-            frozen_to_rext = Dict{Symbol, Symbol}()
-            for (g, en) in frozen_c.pres.gens
-                # For identity Q1: gen q_{en}_1 has tuple {x => g_elem}
-                # Find the eval gen of entity en
-                for (eg, ee) in eval_inst.pres.gens
-                    if ee == en
-                        elem = eval_inst.algebra.gen[eg]
-                        repr = repr_x(eval_inst.algebra, elem)
-                        if repr isa CQLGen && repr.gen == eg
-                            # Check if this eval gen's tuple maps to frozen gen g
-                            felem = frozen_c.algebra.gen[g]
-                            if haskey(eval_inst.algebra.gen, eg)
-                                frozen_to_rext[g] = rename[eg]
-                                break
-                            end
+            frozen_to_rext = get!(frozen_to_rext_cache, att_en) do
+                (_, _, eval_g2t, _) = _eval_query_data(q1, frozen_c)
+                mapping = Dict{Symbol, Symbol}()
+                for (g, en) in frozen_c.pres.gens
+                    felem = frozen_c.algebra.gen[g]
+                    found = nothing
+                    for (eg, (eg_en, tup)) in eval_g2t
+                        eg_en == en || continue
+                        vals = collect(values(tup))
+                        length(vals) == 1 || continue
+                        v = vals[1]
+                        if v == felem || (v isa CQLTerm && felem isa CQLTerm &&
+                                          frozen_c.dp(Equation(v, felem)))
+                            found = eg
+                            break
                         end
                     end
+                    found === nothing && throw(CQLException(
+                        "rext: no eval generator corresponds to frozen generator $g of entity $en"))
+                    haskey(rename, found) || throw(CQLException(
+                        "rext: eval generator $found has no rext variable"))
+                    mapping[g] = rename[found]
                 end
+                mapping
             end
 
             # Substitute Q2 att term: CQLVar(w) → CQLVar(frozen_to_rext[w])

@@ -306,60 +306,37 @@ end
 function _build_counit_transform(q::CQLQuery, j_inst::CQLInstance,
                                   coeval_inst::CQLInstance,
                                   evalcoeval_inst::CQLInstance,
-                                  opts::CQLOptions;
-                                  ec_query_data=nothing)
+                                  opts::CQLOptions; ec_query_data=nothing)
     # The counit maps each element of eval(Q, coeval(Q, J)) to an element of J.
-    # eval(Q, coeval(Q, J)) is built by enumerating tuples from coeval(Q, J)'s algebra.
-    # Each tuple in eval assigns from-variables to coeval elements.
-    # The coeval elements represent (variable, j_element, entity) triples.
-
-    # Reuse pre-computed query data if available, otherwise compute
-    (ec_tuples, ec_t2g, ec_g2t, _) = ec_query_data !== nothing ? ec_query_data : _eval_query_data(q, coeval_inst)
-    # Enumerate tuples for j_inst from the original evaluation
-    (j_tuples, j_t2g, j_g2t, _) = _eval_query_data(q, j_inst.schema == q.src ? j_inst :
-        # J is on Q.dst, so eval(Q, ...) doesn't apply. Use direct algebra.
-        j_inst)
-
-    # For each generator in evalcoeval, find the corresponding generator in j_inst
-    gens = Dict{Symbol, CQLTerm}()
-    for (g, _) in evalcoeval_inst.pres.gens
-        gens[g] = CQLGen(g)  # default: identity
-    end
-
-    # Try to map using algebra structure
-    ec_alg = evalcoeval_inst.algebra
+    # Each generator of eval(Q, coeval(Q, J)) corresponds to a tuple assigning
+    # the from-variables of its entity block to elements of coeval(Q, J).
+    # The coeval generators encode (variable, j_element, entity) triples, so a
+    # tuple corresponds to J-element j exactly when each variable v is assigned
+    # the coeval element of generator (v, j, entity).
     j_alg = j_inst.algebra
 
+    (_, _, ec_g2t, _) = ec_query_data === nothing ?
+        _eval_query_data(q, coeval_inst) : ec_query_data
+    ce_lookup = _coeval_gen_lookup(q, j_alg)
+    ts_rules = _build_typeside_rules(coeval_inst.schema.typeside)
+
+    gens = Dict{Symbol, CQLTerm}()
     for (g, en) in evalcoeval_inst.pres.gens
-        # Each gen in evalcoeval corresponds to a tuple from coeval's algebra.
-        # The coeval's generators encode (var, j_elem, entity) triples.
-        # After eval, each result element corresponds to an assignment of
-        # coeval elements satisfying the query.
-        # The counit should map this back to the original j_elem.
+        haskey(ec_g2t, g) || throw(CQLException(
+            "counit_query: no tuple for generator $g of eval(Q, coeval(Q, J))"))
+        (tgt_en, assignment) = ec_g2t[g]
+        (ctx, _) = q.ens[tgt_en]
 
-        # Use repr_x to get the term for g, then evaluate it through the counit mapping
-        if haskey(ec_g2t, g)
-            (tgt_en, ec_assignment) = ec_g2t[g]
-            # The ec_assignment maps from-variables to coeval algebra elements.
-            # Each coeval element represents a (var, j_elem, entity) triple.
-            # We need to determine which j_elem each coeval element corresponds to.
-            # Since the coeval was built from j_inst, the generator naming encodes this.
-
-            # Find the matching j_inst tuple: look for matching element in j_inst
-            j_en_tuples = get(j_tuples, tgt_en, Dict{Symbol,Any}[])
-            if length(j_en_tuples) == length(get(ec_tuples, tgt_en, Dict{Symbol,Any}[]))
-                # Same number of tuples — use positional mapping
-                ec_en_tuples = ec_tuples[tgt_en]
-                for (i, tup) in enumerate(ec_en_tuples)
-                    ec_gen = ec_t2g[(tgt_en, i)]
-                    if ec_gen == g && i <= length(j_en_tuples)
-                        j_gen = j_t2g[(tgt_en, i)]
-                        gens[g] = CQLGen(j_gen)
-                        break
-                    end
-                end
+        j_found = nothing
+        for j in carrier(j_alg, tgt_en)
+            if _coeval_tuple_matches(coeval_inst, ce_lookup, ts_rules, ctx, assignment, j, tgt_en)
+                j_found = j
+                break
             end
         end
+        j_found === nothing && throw(CQLException(
+            "counit_query: no element of J corresponds to generator $g of entity $tgt_en"))
+        gens[g] = repr_x(j_alg, j_found)
     end
 
     sks = Dict{Symbol, CQLTerm}(s => CQLSk(s) for s in keys(evalcoeval_inst.pres.sks))
@@ -423,71 +400,85 @@ function _build_unit_transform(q::CQLQuery, j_inst::CQLInstance,
                                 evalcoeval_inst::CQLInstance,
                                 opts::CQLOptions)
     j_alg = j_inst.algebra
-    coeval_alg = coeval_inst.algebra
-    ec_alg = evalcoeval_inst.algebra
 
     # Enumerate tuples for eval(Q, coeval(Q, J))
-    (ec_tuples, ec_t2g, ec_g2t, _) = _eval_query_data(q, coeval_inst)
+    (ec_tuples, ec_t2g, _, _) = _eval_query_data(q, coeval_inst)
+    ce_lookup = _coeval_gen_lookup(q, j_alg)
+    ts_rules = _build_typeside_rules(coeval_inst.schema.typeside)
 
-    # For each generator in j_inst, find corresponding generator in evalcoeval_inst
+    # For each generator g : en of J, find the tuple of eval(Q, coeval(Q, J))
+    # whose from-variables are assigned the coeval elements of the generators
+    # (v, j_elem, en) for j_elem = eval_gen(j_alg, g).
     gens = Dict{Symbol, CQLTerm}()
-
     for (g, en) in j_inst.pres.gens
-        # g is a generator of J of entity en (in Q.dst)
-        # We need to find which eval(Q, coeval(Q, J)) element it maps to.
-        # In eval(Q, coeval(Q, J)), tuples enumerate assignments from coeval's algebra.
-        # The coeval generators encode (var, j_elem, entity).
-        # For j_elem = eval_gen(j_alg, g), we can look for the coeval generators
-        # that correspond to this element and find the matching tuple.
-
+        haskey(q.ens, en) || throw(CQLException(
+            "unit_query: query has no entity block for entity $en"))
+        (ctx, _) = q.ens[en]
         j_elem = eval_gen(j_alg, g)
 
-        # For each Q.dst entity en that matches, look at coeval generators
-        # corresponding to element j_elem in entity en.
-        # In eval(Q, coeval(Q, J)), the tuples for entity en enumerate
-        # assignments from coeval's algebra that satisfy the where-clause.
-
-        # Try to find a matching tuple
-        found = false
-        if haskey(ec_tuples, en)
-            tuples = ec_tuples[en]
-            (ctx, _) = q.ens[en]
-
-            for (i, tup) in enumerate(tuples)
-                # Check if this tuple corresponds to j_elem
-                # Each tup[v] is a coeval algebra element
-                # The coeval generator for (v, j_elem, en) should be in the coeval algebra
-                match = true
-                for (v, _) in ctx
-                    coeval_gen_name = nothing
-                    # Find the coeval generator for (v, j_elem, en)
-                    # Coeval generators are named ce1, ce2, etc. in order of creation.
-                    # We need to check if tup[v] corresponds to j_elem.
-
-                    # The coeval generator for (v, j_elem, en) in the coeval's algebra
-                    # was created during eval_coeval_instance. Its repr_x should encode
-                    # the correspondence.
-                    coeval_repr = repr_x(coeval_alg, tup[v])
-                    # The coeval is built with initial_instance, so repr_x gives a CQLTerm
-                    # that's a canonical path from a generator. We need to check if this
-                    # corresponds to the generator for (v, j_elem, en).
-                    # This is tricky in general. For simple cases, use position matching.
-                end
-
-                # Use position matching: element i in j_inst corresponds to tuple i in ec
-                ec_gen = ec_t2g[(en, i)]
-                gens[g] = CQLGen(ec_gen)
-                found = true
+        found = nothing
+        for (i, tup) in enumerate(get(ec_tuples, en, Dict{Symbol, Any}[]))
+            if _coeval_tuple_matches(coeval_inst, ce_lookup, ts_rules, ctx, tup, j_elem, en)
+                found = ec_t2g[(en, i)]
                 break
             end
         end
-
-        if !found
-            gens[g] = CQLGen(g)  # fallback
-        end
+        found === nothing && throw(CQLException(
+            "unit_query: no tuple of eval(Q, coeval(Q, J)) matches generator $g of entity $en"))
+        gens[g] = CQLGen(found)
     end
 
     sks = Dict{Symbol, CQLTerm}(s => CQLSk(s) for s in keys(j_inst.pres.sks))
     CQLTransform(j_inst, evalcoeval_inst, gens, sks)
 end
 
+
+
+"""Rebuild the coeval generator lookup (variable, j_element, dst_entity) → name
+for coeval(Q, J).  Mirrors the naming scheme of `eval_coeval_instance`, which
+iterates the same dictionaries and carrier sets, so the generated names match."""
+function _coeval_gen_lookup(q::CQLQuery, j_alg::Algebra)::Dict{Tuple{Symbol, Any, Symbol}, Symbol}
+    lookup = Dict{Tuple{Symbol, Any, Symbol}, Symbol}()
+    counter = 0
+    for (dst_en, (ctx, _)) in q.ens
+        for j in carrier(j_alg, dst_en)
+            for (v, _) in ctx
+                counter += 1
+                lookup[(v, j, dst_en)] = Symbol("ce", counter)
+            end
+        end
+    end
+    lookup
+end
+
+"""Check whether a tuple from eval(Q, coeval(Q, J)) corresponds to J-element j:
+every from-variable v of the entity block must be assigned the coeval(Q, J)
+element of the coeval generator (v, j, en)."""
+function _coeval_tuple_matches(coeval_inst::CQLInstance, ce_lookup, ts_rules,
+                                ctx, assignment, j, en::Symbol)::Bool
+    coeval_alg = coeval_inst.algebra
+    for (v, _) in ctx
+        ce = get(ce_lookup, (v, j, en), nothing)
+        ce === nothing && return false
+        haskey(assignment, v) || return false
+        actual = assignment[v]
+        if haskey(coeval_alg.gen, ce)
+            expected = coeval_alg.gen[ce]
+            if actual != expected &&
+               !(actual isa CQLTerm && expected isa CQLTerm &&
+                 coeval_inst.dp(Equation(actual, expected)))
+                return false
+            end
+        elseif haskey(coeval_inst.pres.sks, ce)
+            # Type-sorted variable: compare the normalized Skolem value
+            expected = _reduce_typeside(ts_rules, coeval_alg.nf_y(Left(ce)))
+            if actual != expected &&
+               !(actual isa CQLTerm && coeval_inst.dp(Equation(actual, expected)))
+                return false
+            end
+        else
+            return false
+        end
+    end
+    return true
+end

@@ -160,66 +160,34 @@ end
 function _simplify_colimit_names(result::SchemaColimitResult)::SchemaColimitResult
     sch = result.schema
 
-    # Step 0: Merge attributes equated by observation equations.
-    # Obs eqs of form att1(x) = att2(x) mean att1 and att2 are functionally equivalent;
-    # remove one and rename references to the survivor.
-    att_merge_rename = Dict{Symbol, Symbol}()
-    att_merge_remove = Set{Symbol}()
-    # Union-find on attribute names
-    att_parent = Dict{Symbol, Symbol}()
-    function att_find(x)
-        haskey(att_parent, x) || (att_parent[x] = x)
-        while att_parent[x] != x
-            att_parent[x] = att_parent[att_parent[x]]
-            x = att_parent[x]
+    # Reconstruct the exact prefixed names from the known source schemas
+    # (see eval_schema_colimit: entities are Symbol(sname, "_", en) and
+    # FKs/atts are Symbol(sname, "_", src_entity, "_", original_name)), so
+    # that schema/entity/FK/att names containing underscores are not mis-split.
+    en_suffixes = Dict{Symbol, Symbol}()   # prefixed entity -> original name
+    fk_suffixes = Dict{Symbol, Symbol}()   # prefixed FK -> original name
+    att_suffixes = Dict{Symbol, Symbol}()  # prefixed att -> original name
+    for sname in result.names
+        haskey(result.mappings, sname) || continue
+        src_sch = result.mappings[sname].src
+        for en in src_sch.ens
+            en_suffixes[Symbol(sname, "_", en)] = en
         end
-        x
-    end
-    function att_union!(a, b)
-        ra, rb = att_find(a), att_find(b)
-        if ra != rb
-            if string(ra) <= string(rb)
-                att_parent[rb] = ra
-            else
-                att_parent[ra] = rb
-            end
+        for (fk, (src, _)) in src_sch.fks
+            orig = _strip_entity_prefix(fk, src)
+            fk_suffixes[Symbol(sname, "_", src, "_", orig)] = orig
+        end
+        for (att, (src, _)) in src_sch.atts
+            orig = _strip_entity_prefix(att, src)
+            att_suffixes[Symbol(sname, "_", src, "_", orig)] = orig
         end
     end
 
-    # Merge attributes equated by obs_eqs
-    for (en, eq) in sch.obs_eqs
-        if eq.lhs isa CQLAtt && eq.rhs isa CQLAtt &&
-           eq.lhs.arg isa CQLVar && eq.rhs.arg isa CQLVar
-            a, b = eq.lhs.att, eq.rhs.att
-            haskey(sch.atts, a) && haskey(sch.atts, b) || continue
-            att_union!(a, b)
-        end
-    end
-
-    # Step 0c: Build merge rename/remove from union-find
-    for att in keys(sch.atts)
-        haskey(att_parent, att) || continue
-        canonical = att_find(att)
-        if att != canonical
-            att_merge_rename[att] = canonical
-            push!(att_merge_remove, att)
-        end
-    end
-    if !isempty(att_merge_remove)
-        merge_rename_atts = [(string(old), string(new_name)) for (old, new_name) in att_merge_rename]
-        merge_remove_atts = [(string(att), "") for att in att_merge_remove]
-        result = eval_modify_colimit(result, Tuple{String,String}[], Tuple{String,String}[],
-                                      merge_rename_atts, Tuple{String,String}[], merge_remove_atts)
-        sch = result.schema
-    end
-
-    # Step 1: Build entity rename map: strip "SchemaName_" prefix if the suffix is unique
+    # Build entity rename map: strip "SchemaName_" prefix if the suffix is unique
     en_suffix_count = Dict{Symbol, Int}()
     en_full_to_suffix = Dict{Symbol, Symbol}()
     for en in sch.ens
-        s = string(en)
-        idx = findfirst('_', s)
-        suffix = idx !== nothing ? Symbol(s[idx+1:end]) : en
+        suffix = get(en_suffixes, en, en)
         en_full_to_suffix[en] = suffix
         en_suffix_count[suffix] = get(en_suffix_count, suffix, 0) + 1
     end
@@ -236,10 +204,7 @@ function _simplify_colimit_names(result::SchemaColimitResult)::SchemaColimitResu
     fk_suffix_count = Dict{Symbol, Int}()
     fk_full_to_suffix = Dict{Symbol, Symbol}()
     for fk in keys(sch.fks)
-        s = string(fk)
-        # Strip both schema and entity prefix (parts[3:end])
-        parts = split(s, '_')
-        suffix = length(parts) >= 3 ? Symbol(join(parts[3:end], '_')) : fk
+        suffix = get(fk_suffixes, fk, fk)
         fk_full_to_suffix[fk] = suffix
         fk_suffix_count[suffix] = get(fk_suffix_count, suffix, 0) + 1
     end
@@ -252,39 +217,20 @@ function _simplify_colimit_names(result::SchemaColimitResult)::SchemaColimitResu
         end
     end
 
-    # Build att rename map: strip "SchemaName_Entity_" prefix if suffix is unique globally,
-    # or use entity-qualified name "Entity__Suffix" via greedy assignment (first alphabetically wins)
+    # Build att rename map similarly
     att_suffix_count = Dict{Symbol, Int}()
     att_full_to_suffix = Dict{Symbol, Symbol}()
     for att in keys(sch.atts)
-        s = string(att)
-        # Strip both schema and entity prefix (parts[3:end]) to get base name
-        parts = split(s, '_')
-        suffix = length(parts) >= 3 ? Symbol(join(parts[3:end], '_')) : att
+        suffix = get(att_suffixes, att, att)
         att_full_to_suffix[att] = suffix
         att_suffix_count[suffix] = get(att_suffix_count, suffix, 0) + 1
     end
 
     att_rename = Dict{Symbol, Symbol}()
-    # First pass: globally unique suffixes
     for att in keys(sch.atts)
         suffix = att_full_to_suffix[att]
         if att_suffix_count[suffix] == 1 && suffix != att
             att_rename[att] = suffix
-        end
-    end
-    # Second pass: greedy entity-qualified naming for non-unique suffixes
-    entity_suffix_taken = Set{Tuple{Symbol,Symbol}}()
-    for att in sort(collect(keys(sch.atts)))  # alphabetical order for greedy assignment
-        suffix = att_full_to_suffix[att]
-        att_suffix_count[suffix] == 1 && continue  # already handled
-        entity = sch.atts[att][1]
-        display_entity = get(en_rename, entity, entity)
-        key = (display_entity, suffix)
-        qualified = Symbol(display_entity, :__, suffix)
-        if !(key in entity_suffix_taken) && qualified != att
-            att_rename[att] = qualified
-            push!(entity_suffix_taken, key)
         end
     end
 
@@ -304,13 +250,9 @@ function _simplify_colimit_names(result::SchemaColimitResult)::SchemaColimitResu
     # subsequent modify blocks can reference them (e.g., "Person -> P")
     new_canonical = copy(simplified.entity_canonical)
     for (prefixed, canonical) in simplified.entity_canonical
-        s = string(prefixed)
-        idx = findfirst('_', s)
-        if idx !== nothing
-            suffix = Symbol(s[idx+1:end])
-            if !haskey(new_canonical, suffix)
-                new_canonical[suffix] = canonical
-            end
+        suffix = get(en_suffixes, prefixed, prefixed)
+        if suffix != prefixed && !haskey(new_canonical, suffix)
+            new_canonical[suffix] = canonical
         end
     end
     SchemaColimitResult(simplified.schema, simplified.mappings, simplified.names, new_canonical)
@@ -322,11 +264,22 @@ function eval_constraints_exp(env::Env, e)::CQLConstraints
         sch = eval_schema(env, e.schema_ref)
         return CQLConstraints(sch, EGD[])
     elseif e isa ConstraintsInclude
-        sch = eval_schema(env, e.schema_ref)
-        return CQLConstraints(sch, EGD[])
+        throw(CQLException(
+            "constraints 'include' is not implemented; returning empty constraints " *
+            "silently would make chase a no-op"))
     elseif e isa ConstraintsFromSchema
+        # Derive one ED per schema equation: forall x:E -> where lhs(x) = rhs(x)
         sch = eval_schema(env, e.schema_ref)
-        return CQLConstraints(sch, EGD[])  # fromSchema generates trivial constraints
+        egds = EGD[]
+        for (en, eq) in sch.path_eqs
+            push!(egds, EGD([(Symbol("_unit"), en)], Equation[],
+                            Tuple{Symbol,Symbol}[], [eq]))
+        end
+        for (en, eq) in sch.obs_eqs
+            push!(egds, EGD([(Symbol("_unit"), en)], Equation[],
+                            Tuple{Symbol,Symbol}[], [eq]))
+        end
+        return CQLConstraints(sch, egds)
     end
     return _eval_constraints_raw_exp(env, e)
 end
