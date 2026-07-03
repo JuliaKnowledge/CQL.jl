@@ -11,6 +11,27 @@ const _RDF_NS = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
 const _RDFS_NS = "http://www.w3.org/2000/01/rdf-schema#"
 const _XSD_DEFAULT = "http://www.w3.org/2001/XMLSchema#String"
 
+struct RDFTriple
+    subject::String
+    predicate::String
+    object_uri::Union{String,Nothing}
+    literal_value::Union{String,Nothing}
+    literal_datatype::Union{String,Nothing}
+    literal_lang::Union{String,Nothing}
+end
+
+_rdf_resource_triple(subject::AbstractString, predicate::AbstractString, object_uri::AbstractString) =
+    RDFTriple(String(subject), String(predicate), String(object_uri), nothing, nothing, nothing)
+
+function _rdf_literal_triple(subject::AbstractString, predicate::AbstractString,
+                             literal_value::AbstractString;
+                             datatype::Union{AbstractString,Nothing}=nothing,
+                             lang::Union{AbstractString,Nothing}=nothing)
+    RDFTriple(String(subject), String(predicate), nothing, String(literal_value),
+              datatype === nothing ? nothing : String(datatype),
+              lang === nothing ? nothing : String(lang))
+end
+
 """Convert a CQL type to an XSD URI, using the external_types map if available."""
 function _rdf_type_convert(ty::String, type_map::Dict{String,String})::String
     haskey(type_map, ty) && return type_map[ty]
@@ -79,15 +100,14 @@ function eval_export_rdf_instance_xml(env, inst_name::String, filepath::String,
     # Build type map from external_types (ty -> xsd_uri)
     type_map = copy(external_types)
 
-    # Collect all triples as (subject, predicate, object_uri_or_nothing, object_literal_or_nothing)
-    triples = Tuple{String,String,Union{String,Nothing},Union{String,Nothing}}[]
+    triples = RDFTriple[]
 
     # --- Schema triples ---
     sorted_ens = sort(collect(sch.ens))
 
     for en in sorted_ens
         en_str = string(en)
-        push!(triples, ("cql://entity/$en_str", _RDF_NS * "type", _RDFS_NS * "Class", nothing))
+        push!(triples, _rdf_resource_triple("cql://entity/$en_str", _RDF_NS * "type", _RDFS_NS * "Class"))
     end
 
     for en in sorted_ens
@@ -98,18 +118,18 @@ function eval_export_rdf_instance_xml(env, inst_name::String, filepath::String,
             ty_str = string(ty_sym)
             range_uri = _rdf_type_convert(ty_str, type_map)
             att_uri = "cql://attribute/$en_str/$att_name"
-            push!(triples, (att_uri, _RDF_NS * "type", _RDF_NS * "Property", nothing))
-            push!(triples, (att_uri, _RDFS_NS * "domain", "cql://entity/$en_str", nothing))
-            push!(triples, (att_uri, _RDFS_NS * "range", range_uri, nothing))
+            push!(triples, _rdf_resource_triple(att_uri, _RDF_NS * "type", _RDF_NS * "Property"))
+            push!(triples, _rdf_resource_triple(att_uri, _RDFS_NS * "domain", "cql://entity/$en_str"))
+            push!(triples, _rdf_resource_triple(att_uri, _RDFS_NS * "range", range_uri))
         end
         # Foreign keys from this entity
         for (fk_sym, tgt_en) in schema_fks_from(sch, en)
             fk_name = _display_name(fk_sym)
             tgt_str = string(tgt_en)
             fk_uri = "cql://foreign_key/$en_str/$fk_name"
-            push!(triples, (fk_uri, _RDF_NS * "type", _RDF_NS * "Property", nothing))
-            push!(triples, (fk_uri, _RDFS_NS * "domain", "cql://entity/$en_str", nothing))
-            push!(triples, (fk_uri, _RDFS_NS * "range", "cql://entity/$tgt_str", nothing))
+            push!(triples, _rdf_resource_triple(fk_uri, _RDF_NS * "type", _RDF_NS * "Property"))
+            push!(triples, _rdf_resource_triple(fk_uri, _RDFS_NS * "domain", "cql://entity/$en_str"))
+            push!(triples, _rdf_resource_triple(fk_uri, _RDFS_NS * "range", "cql://entity/$tgt_str"))
         end
     end
 
@@ -137,7 +157,7 @@ function eval_export_rdf_instance_xml(env, inst_name::String, filepath::String,
         for x in elements
             uri = en_resources[en][x]
             # rdf:type
-            push!(triples, (uri, _RDF_NS * "type", "cql://entity/$en_str", nothing))
+            push!(triples, _rdf_resource_triple(uri, _RDF_NS * "type", "cql://entity/$en_str"))
         end
     end
 
@@ -145,14 +165,16 @@ function eval_export_rdf_instance_xml(env, inst_name::String, filepath::String,
     for en in sorted_ens
         en_str = string(en)
         elements = en_elements[en]
-        for (att_sym, _) in schema_atts_from(sch, en)
+        for (att_sym, ty_sym) in schema_atts_from(sch, en)
             att_name = _display_name(att_sym)
+            datatype_uri = _rdf_type_convert(string(ty_sym), type_map)
             for x in elements
                 val_term = eval_att(alg, att_sym, x)
                 val_str = _rdf_value_string(val_term, alg)
                 val_str === nothing && continue
                 uri = en_resources[en][x]
-                push!(triples, (uri, "cql://attribute/$en_str/$att_name", nothing, val_str))
+                push!(triples, _rdf_literal_triple(uri, "cql://attribute/$en_str/$att_name", val_str;
+                                                   datatype=datatype_uri))
             end
         end
     end
@@ -167,7 +189,7 @@ function eval_export_rdf_instance_xml(env, inst_name::String, filepath::String,
                 tgt_x = eval_fk(alg, fk_sym, x)
                 tgt_uri = en_resources[tgt_en][tgt_x]
                 uri = en_resources[en][x]
-                push!(triples, (uri, "cql://foreign_key/$en_str/$fk_name", tgt_uri, nothing))
+                push!(triples, _rdf_resource_triple(uri, "cql://foreign_key/$en_str/$fk_name", tgt_uri))
             end
         end
     end
@@ -180,8 +202,8 @@ function eval_export_rdf_instance_xml(env, inst_name::String, filepath::String,
     end
 end
 
-"""Generate RDF/XML string from a list of triples."""
-function _triples_to_rdf_xml(triples::Vector{Tuple{String,String,Union{String,Nothing},Union{String,Nothing}}})::String
+"""Generate RDF/XML string from a list of RDF triples."""
+function _triples_to_rdf_xml(triples::Vector{RDFTriple})::String
     # Collect unique namespace URIs from predicates
     ns_map = Dict{String,String}(
         "rdf" => _RDF_NS,
@@ -203,8 +225,8 @@ function _triples_to_rdf_xml(triples::Vector{Tuple{String,String,Union{String,No
     end
 
     # Pre-scan predicates
-    for (_, pred, _, _) in triples
-        ensure_ns(pred)
+    for triple in triples
+        ensure_ns(triple.predicate)
     end
 
     io = IOBuffer()
@@ -216,19 +238,27 @@ function _triples_to_rdf_xml(triples::Vector{Tuple{String,String,Union{String,No
     println(io, ">")
 
     # Group triples by subject
-    subj_triples = Dict{String, Vector{Tuple{String,Union{String,Nothing},Union{String,Nothing}}}}()
-    for (subj, pred, obj_uri, obj_lit) in triples
-        push!(get!(subj_triples, subj, []), (pred, obj_uri, obj_lit))
+    subj_triples = Dict{String, Vector{RDFTriple}}()
+    for triple in triples
+        push!(get!(subj_triples, triple.subject, RDFTriple[]), triple)
     end
 
     for subj in sort(collect(keys(subj_triples)))
         println(io, "  <rdf:Description rdf:about=\"$(_xml_escape(subj))\">")
-        for (pred, obj_uri, obj_lit) in subj_triples[subj]
-            prefix, localname = ensure_ns(pred)
-            if obj_uri !== nothing
-                println(io, "    <$prefix:$localname rdf:resource=\"$(_xml_escape(obj_uri))\"/>")
+        for triple in subj_triples[subj]
+            prefix, localname = ensure_ns(triple.predicate)
+            if triple.object_uri !== nothing
+                println(io, "    <$prefix:$localname rdf:resource=\"$(_xml_escape(triple.object_uri))\"/>")
             else
-                println(io, "    <$prefix:$localname>$(_xml_escape(obj_lit))</$(prefix):$(localname)>")
+                attrs = IOBuffer()
+                if triple.literal_datatype !== nothing
+                    print(attrs, " rdf:datatype=\"$(_xml_escape(triple.literal_datatype))\"")
+                end
+                if triple.literal_lang !== nothing
+                    print(attrs, " xml:lang=\"$(_xml_escape(triple.literal_lang))\"")
+                end
+                println(io,
+                        "    <$prefix:$localname$(String(take!(attrs)))>$(_xml_escape(something(triple.literal_value, "")))</$(prefix):$(localname)>")
             end
         end
         println(io, "  </rdf:Description>")
@@ -270,16 +300,21 @@ function eval_import_rdf_all(path::AbstractString)::CQLInstance
     gens = Dict{Symbol, Symbol}()
     eqs = Set{Equation}()
     gen_order = Symbol[]
-    for (i, (subj, pred, obj)) in enumerate(triples)
+    for (i, triple) in enumerate(triples)
+        obj = triple.object_uri !== nothing ?
+              triple.object_uri :
+              _serialize_rdf_literal(something(triple.literal_value, "");
+                                     datatype=triple.literal_datatype,
+                                     lang=triple.literal_lang)
         gen_sym = Symbol(string(i - 1))
         gens[gen_sym] = :R
         push!(gen_order, gen_sym)
         push!(eqs, Equation(
             CQLAtt(:subject, CQLGen(gen_sym)),
-            CQLSym(Symbol(subj), CQLTerm[])))
+            CQLSym(Symbol(triple.subject), CQLTerm[])))
         push!(eqs, Equation(
             CQLAtt(:predicate, CQLGen(gen_sym)),
-            CQLSym(Symbol(pred), CQLTerm[])))
+            CQLSym(Symbol(triple.predicate), CQLTerm[])))
         push!(eqs, Equation(
             CQLAtt(:object, CQLGen(gen_sym)),
             CQLSym(Symbol(obj), CQLTerm[])))
@@ -293,10 +328,26 @@ end
 # RDF/XML Parser — minimal parser using XML.jl
 # ============================================================================
 
-"""Parse RDF/XML string into a list of (subject, predicate, object) string triples."""
-function _parse_rdf_xml(input::String)::Vector{Tuple{String,String,String}}
+function _serialize_rdf_literal(value::String; datatype::Union{String,Nothing}=nothing,
+                                lang::Union{String,Nothing}=nothing)::String
+    if datatype === nothing && lang === nothing
+        return value
+    end
+    escaped = replace(value, '\\' => "\\\\", '"' => "\\\"", '\n' => "\\n",
+                      '\r' => "\\r", '\t' => "\\t")
+    literal = "\"$escaped\""
+    if lang !== nothing
+        return literal * "@" * lang
+    elseif datatype !== nothing
+        return literal * "^^<" * datatype * ">"
+    end
+    literal
+end
+
+"""Parse RDF/XML string into a list of RDF triples."""
+function _parse_rdf_xml(input::String)::Vector{RDFTriple}
     doc = XMLParser.parse(input, XMLParser.Node)
-    triples = Tuple{String,String,String}[]
+    triples = RDFTriple[]
 
     # Find the root element (skip Document, Declaration, etc.)
     root_elem = nothing
@@ -308,20 +359,18 @@ function _parse_rdf_xml(input::String)::Vector{Tuple{String,String,String}}
     end
     root_elem === nothing && return triples
 
-    # Build namespace map from root
-    ns_map = _rdfxml_collect_namespaces(root_elem)
-
     # Check for rdf:RDF root
     tag = XMLParser.tag(root_elem)
     local_tag = _rdfxml_local_name(tag)
+    base_ns = _rdfxml_collect_namespaces(root_elem)
 
     if local_tag == "RDF"
         for child in XMLParser.children(root_elem)
             XMLParser.nodetype(child) == XMLParser.Element || continue
-            _rdfxml_parse_node!(triples, child, root_elem)
+            _rdfxml_parse_node!(triples, child, base_ns)
         end
     else
-        _rdfxml_parse_node!(triples, root_elem, root_elem)
+        _rdfxml_parse_node!(triples, root_elem, base_ns)
     end
 
     triples
@@ -343,14 +392,11 @@ function _rdfxml_collect_namespaces(elem::XMLParser.Node)::Dict{String,String}
     ns_map
 end
 
-"""Collect all namespace declarations from an element and its ancestors."""
-function _rdfxml_collect_all_namespaces(elem::XMLParser.Node, root::XMLParser.Node)::Dict{String,String}
-    # Walk from root to elem collecting namespaces
-    # Since XML.jl doesn't have parentnode, collect from root and elem
-    ns_map = _rdfxml_collect_namespaces(root)
-    if elem !== root
-        merge!(ns_map, _rdfxml_collect_namespaces(elem))
-    end
+"""Extend an inherited namespace map with declarations on the current element."""
+function _rdfxml_extend_namespaces(parent_ns::Dict{String,String},
+                                   elem::XMLParser.Node)::Dict{String,String}
+    ns_map = copy(parent_ns)
+    merge!(ns_map, _rdfxml_collect_namespaces(elem))
     ns_map
 end
 
@@ -367,38 +413,10 @@ function _rdfxml_prefix(tag::String)::String
 end
 
 """Resolve a prefixed name to a full URI using namespace maps."""
-function _rdfxml_resolve_name(name::String, elem::XMLParser.Node, root::XMLParser.Node)::String
+function _rdfxml_resolve_name(name::String, ns_map::Dict{String,String})::String
     prefix = _rdfxml_prefix(name)
     localname = _rdfxml_local_name(name)
-
-    # Look for namespace in element and ancestors
-    ns_uri = _rdfxml_find_ns(elem, root, prefix)
-    if ns_uri !== nothing
-        return ns_uri * localname
-    end
-
-    # If no namespace found, return local name
-    return localname
-end
-
-"""Find the namespace URI for a prefix by searching the element and root."""
-function _rdfxml_find_ns(elem::XMLParser.Node, root::XMLParser.Node, prefix::String)::Union{String,Nothing}
-    # Check element first
-    attrs = XMLParser.attributes(elem)
-    ns_attr = prefix == "" ? "xmlns" : "xmlns:$prefix"
-    if attrs !== nothing && haskey(attrs, ns_attr)
-        return attrs[ns_attr]
-    end
-
-    # Check root
-    if elem !== root
-        rattrs = XMLParser.attributes(root)
-        if rattrs !== nothing && haskey(rattrs, ns_attr)
-            return rattrs[ns_attr]
-        end
-    end
-
-    nothing
+    haskey(ns_map, prefix) ? ns_map[prefix] * localname : localname
 end
 
 """Get the rdf:about, rdf:ID, or rdf:nodeID from an element to determine subject."""
@@ -420,57 +438,85 @@ function _rdfxml_get_subject(elem::XMLParser.Node)::String
     return "_:bnode_$(objectid(elem))"
 end
 
+function _rdfxml_resolve_attribute_uri(value::String, ns_map::Dict{String,String})::String
+    if occursin("://", value) || startswith(value, "urn:") || startswith(value, "#") ||
+       startswith(value, "_:")
+        return value
+    elseif occursin(":", value)
+        return _rdfxml_resolve_name(value, ns_map)
+    end
+    value
+end
+
 """Parse a node element (rdf:Description or typed node) into triples."""
-function _rdfxml_parse_node!(triples::Vector{Tuple{String,String,String}},
-                             elem::XMLParser.Node, root::XMLParser.Node)
+function _rdfxml_parse_node!(triples::Vector{RDFTriple},
+                             elem::XMLParser.Node, parent_ns::Dict{String,String})
+    ns_map = _rdfxml_extend_namespaces(parent_ns, elem)
     subject = _rdfxml_get_subject(elem)
 
     # If element is not rdf:Description, add rdf:type triple
     tag = XMLParser.tag(elem)
     local_tag = _rdfxml_local_name(tag)
     if local_tag != "Description"
-        type_uri = _rdfxml_resolve_name(tag, elem, root)
-        push!(triples, (subject, _RDF_NS * "type", type_uri))
+        type_uri = _rdfxml_resolve_name(tag, ns_map)
+        push!(triples, _rdf_resource_triple(subject, _RDF_NS * "type", type_uri))
     end
 
     # Process child property elements
     for child in XMLParser.children(elem)
         XMLParser.nodetype(child) == XMLParser.Element || continue
-        _rdfxml_parse_property!(triples, subject, child, root)
+        _rdfxml_parse_property!(triples, subject, child, ns_map)
     end
 end
 
 """Parse a property element to extract a triple."""
-function _rdfxml_parse_property!(triples::Vector{Tuple{String,String,String}},
-                                 subject::String, elem::XMLParser.Node, root::XMLParser.Node)
+function _rdfxml_parse_property!(triples::Vector{RDFTriple},
+                                 subject::String, elem::XMLParser.Node,
+                                 parent_ns::Dict{String,String})
+    ns_map = _rdfxml_extend_namespaces(parent_ns, elem)
     tag = XMLParser.tag(elem)
-    predicate = _rdfxml_resolve_name(tag, elem, root)
+    predicate = _rdfxml_resolve_name(tag, ns_map)
 
     attrs = XMLParser.attributes(elem)
     if attrs === nothing
         attrs = Dict{String,String}()
     end
 
-    # Check for rdf:resource (URI object)
+    resource_uri = nothing
+    node_id = nothing
+    parse_type = nothing
+    literal_datatype = nothing
+    literal_lang = nothing
     for (aname, aval) in attrs
         localname = _rdfxml_local_name(aname)
         if localname == "resource"
-            push!(triples, (subject, predicate, aval))
-            return
+            resource_uri = _rdfxml_resolve_attribute_uri(aval, ns_map)
         elseif localname == "nodeID"
-            push!(triples, (subject, predicate, "_:" * aval))
-            return
+            node_id = aval
+        elseif localname == "parseType"
+            parse_type = aval
+        elseif localname == "datatype"
+            literal_datatype = _rdfxml_resolve_attribute_uri(aval, ns_map)
+        elseif aname == "xml:lang" || (_rdfxml_prefix(aname) == "xml" && localname == "lang")
+            literal_lang = aval
         end
     end
 
+    if resource_uri !== nothing
+        push!(triples, _rdf_resource_triple(subject, predicate, resource_uri))
+        return
+    elseif node_id !== nothing
+        push!(triples, _rdf_resource_triple(subject, predicate, "_:" * node_id))
+        return
+    end
+
     # Check for rdf:parseType
-    parse_type = get(attrs, "rdf:parseType", get(attrs, "parseType", nothing))
     if parse_type == "Resource"
         bnode = "_:bnode_$(objectid(elem))_res"
-        push!(triples, (subject, predicate, bnode))
+        push!(triples, _rdf_resource_triple(subject, predicate, bnode))
         for child in XMLParser.children(elem)
             XMLParser.nodetype(child) == XMLParser.Element || continue
-            _rdfxml_parse_property!(triples, bnode, child, root)
+            _rdfxml_parse_property!(triples, bnode, child, ns_map)
         end
         return
     end
@@ -482,10 +528,11 @@ function _rdfxml_parse_property!(triples::Vector{Tuple{String,String,String}},
     end
 
     if !isempty(children_elems)
-        child = children_elems[1]
-        _rdfxml_parse_node!(triples, child, root)
-        obj = _rdfxml_get_subject(child)
-        push!(triples, (subject, predicate, obj))
+        for child in children_elems
+            _rdfxml_parse_node!(triples, child, ns_map)
+            obj = _rdfxml_get_subject(child)
+            push!(triples, _rdf_resource_triple(subject, predicate, obj))
+        end
         return
     end
 
@@ -498,5 +545,7 @@ function _rdfxml_parse_property!(triples::Vector{Tuple{String,String,String}},
     end
     text = strip(join(text_parts))
 
-    push!(triples, (subject, predicate, text))
+    push!(triples, _rdf_literal_triple(subject, predicate, text;
+                                       datatype=literal_datatype,
+                                       lang=literal_lang))
 end

@@ -135,8 +135,17 @@ function _parse_declaration!(ps::ParseState)::Exp
     end
 
     # html/md blocks (comments with HTML/markdown content) - skip entirely
-    if lookahead(ps, "html") || lookahead(ps, "md")
-        _skip_unknown_declaration!(ps)
+    if lookahead(ps, "html")
+        expect!(ps, "html")
+        _skip_to_end_of_decl!(ps)
+        skip_ws!(ps)
+        if at_end(ps)
+            return Exp(COMMAND, "__html_skip__", nothing)
+        end
+        return _parse_declaration!(ps)  # recursively parse next declaration
+    elseif lookahead(ps, "md")
+        expect!(ps, "md")
+        _skip_to_end_of_decl!(ps)
         skip_ws!(ps)
         if at_end(ps)
             return Exp(COMMAND, "__html_skip__", nothing)
@@ -407,8 +416,8 @@ function _parse_command_body!(ps::ParseState)
                         while !at_end(ps2)
                             skip_ws!(ps2)
                             at_end(ps2) && break
-                            c = peek_char(ps2)
-                            (c == '}' || c == 'o') && break  # end or 'options'
+                            peek_char(ps2) == '}' && break
+                            lookahead(ps2, "options") && break
                             ty_name = read_identifier!(ps2)
                             skip_ws!(ps2)
                             expect!(ps2, "->")
@@ -508,45 +517,5 @@ function _skip_to_end_of_decl!(ps::ParseState)
                 advance!(ps)
             end
         end
-    end
-end
-
-"""Skip an unknown declaration (like 'html { ... }')."""
-function _skip_unknown_declaration!(ps::ParseState)
-    # Skip everything until we've passed any brace blocks
-    while !at_end(ps)
-        c = peek_char(ps)
-        if c == '{'
-            advance!(ps)
-            _skip_brace_block!(ps)
-            break
-        elseif c == '\n'
-            advance!(ps)
-            break
-        else
-            advance!(ps)
-        end
-    end
-end
-
-"""Skip contents of a brace block (assumes opening '{' already consumed)."""
-function _skip_brace_block!(ps::ParseState)
-    depth = 1
-    while !at_end(ps) && depth > 0
-        c = peek_char(ps)
-        if c == '{'
-            depth += 1
-        elseif c == '}'
-            depth -= 1
-        elseif c == '"'
-            advance!(ps)
-            while !at_end(ps) && peek_char(ps) != '"'
-                if peek_char(ps) == '\\'
-                    advance!(ps)
-                end
-                advance!(ps)
-            end
-        end
-        advance!(ps)
     end
 end

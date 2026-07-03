@@ -27,8 +27,10 @@ using CQL
     include("test_review_fixes_constraints.jl")
     include("test_review_fixes_core.jl")
     include("test_review_fixes_delta.jl")
+    include("test_review_fixes_parser_instance.jl")
     include("test_review_fixes_query.jl")
     include("test_review_fixes_colimit_names.jl")
     include("test_review_fixes_pi.jl")
+    include("test_review_fixes_rdf.jl")
     include("test_semantic_interop.jl")
 end

@@ -170,6 +170,7 @@ function _parse_modify_colimit!(ps::ParseState)
     rename_atts = Tuple{String,String}[]
     remove_fks = Tuple{String,String}[]
     remove_atts = Tuple{String,String}[]
+    options = Tuple{String,String}[]
 
     if lookahead(ps, "{")
         parse_braces!(ps, function(ps2)
@@ -190,7 +191,7 @@ function _parse_modify_colimit!(ps::ParseState)
                         append!(remove_atts, parse_many!(ps2, _parse_remove!))
                     end
                 elseif try_expect!(ps2, "options")
-                    parse_many!(ps2, parse_option!)  # consume but ignore
+                    append!(options, parse_many!(ps2, parse_option!))
                 else
                     break
                 end
@@ -198,7 +199,7 @@ function _parse_modify_colimit!(ps::ParseState)
         end)
     end
 
-    SchemaColimitModify(base_name, rename_ens, rename_fks, rename_atts, remove_fks, remove_atts)
+    SchemaColimitModify(base_name, rename_ens, rename_fks, rename_atts, remove_fks, remove_atts, options)
 end
 
 """Parse a rename: old_name -> new_name"""

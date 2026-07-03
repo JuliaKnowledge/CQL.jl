@@ -84,4 +84,38 @@ _mk_collage(eqs; syms=Dict{Symbol, Tuple{Vector{Symbol}, Symbol}}(),
             @test issubset(Set(CQL.term_vars(r.rhs)), Set(CQL.term_vars(r.lhs)))
         end
     end
+
+    @testset "KB cache stores only converged runs" begin
+        empty!(CQL._KB_CACHE)
+        empty!(CQL._KB_PREC_HINT)
+
+        o(a, b) = CQLSym(:o, CQLTerm[a, b])
+        e = CQLSym(:e, CQLTerm[])
+        I(a) = CQLSym(:I, CQLTerm[a])
+        x = CQLVar(:x)
+        y = CQLVar(:y)
+        z = CQLVar(:z)
+        eqs = [
+            Equation(o(o(x, y), z), o(x, o(y, z))),
+            Equation(o(e, x), x),
+            Equation(o(I(x), x), e),
+        ]
+        prec = Dict(:o => 30, :I => 20, :e => 10)
+        (_, _, complete) = CQL.kb_complete(eqs, prec; timeout_seconds=0)
+        @test !complete
+
+        fn_sigs = Dict{Symbol, Tuple{Vector{Symbol}, Symbol}}(
+            :o => ([:T, :T], :T), :I => ([:T], :T), :e => (Symbol[], :T))
+        ctx_xyz = CQL.Ctx(:x => CQL.Left(:T), :y => CQL.Left(:T), :z => CQL.Left(:T))
+        col = _mk_collage([(ctx_xyz, eqs[1]),
+                           (CQL.Ctx(:x => CQL.Left(:T)), eqs[2]),
+                           (CQL.Ctx(:x => CQL.Left(:T)), eqs[3])];
+                          syms=fn_sigs)
+        opts = default_options()
+        opts.int_ops[CQL.TIMEOUT] = 0
+        opts.str_ops[CQL.COMPLETION_PRECEDENCE] = "o I e"
+        CQL.kb_completion_prover(col, opts)
+
+        @test all(value[3] for value in values(CQL._KB_CACHE))
+    end
 end

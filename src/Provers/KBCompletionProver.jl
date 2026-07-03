@@ -90,39 +90,6 @@ function _occurs_in(v::Symbol, t::CQLTerm, subst::Dict{Symbol, CQLTerm})::Bool
     end
 end
 
-"""Fully apply a substitution to a term (chase all variable bindings)."""
-function full_apply_subst(t::CQLTerm, subst::Dict{Symbol, CQLTerm})::CQLTerm
-    if t isa CQLVar
-        t2 = _walk(t, subst)
-        if t2 isa CQLVar
-            return t2
-        end
-        return full_apply_subst(t2, subst)
-    elseif t isa CQLSym
-        changed = false
-        new_args = t.args
-        for (i, a) in enumerate(t.args)
-            na = full_apply_subst(a, subst)
-            if na !== a
-                if !changed
-                    new_args = copy(t.args)
-                    changed = true
-                end
-                new_args[i] = na
-            end
-        end
-        return changed ? CQLSym(t.sym, new_args) : t
-    elseif t isa CQLFk
-        na = full_apply_subst(t.arg, subst)
-        return na === t.arg ? t : CQLFk(t.fk, na)
-    elseif t isa CQLAtt
-        na = full_apply_subst(t.arg, subst)
-        return na === t.arg ? t : CQLAtt(t.att, na)
-    else
-        return t  # CQLGen, CQLSk
-    end
-end
-
 # ============================================================================
 # Knuth-Bendix Ordering (KBO) — primary term ordering
 # ============================================================================
@@ -594,8 +561,8 @@ function _cp_at_subterms!(out::Vector{Equation}, r1::RewriteRule,
 
     # Try unification at this position
     if unify_reuse!(t, r2_lhs, unify_buf)
-        cp_lhs = full_apply_subst(replace_at(r1.lhs, path, r2_rhs), unify_buf)
-        cp_rhs = full_apply_subst(r1.rhs, unify_buf)
+        cp_lhs = apply_subst_fully(replace_at(r1.lhs, path, r2_rhs), unify_buf)
+        cp_rhs = apply_subst_fully(r1.rhs, unify_buf)
         if cp_lhs != cp_rhs
             push!(out, Equation(cp_lhs, cp_rhs))
         end
@@ -864,27 +831,60 @@ end
 # Unfailing completion: passive equation checking
 # ============================================================================
 
+struct PassiveRewrite
+    from::CQLTerm
+    to::CQLTerm
+end
+
+struct PassiveEquationIndex
+    by_head::Dict{Symbol,Vector{PassiveRewrite}}
+    wildcard::Vector{PassiveRewrite}
+end
+
+function PassiveEquationIndex(passive::Vector{Equation})
+    by_head = Dict{Symbol,Vector{PassiveRewrite}}()
+    wildcard = PassiveRewrite[]
+    for peq in passive
+        for (from, to) in ((peq.lhs, peq.rhs), (peq.rhs, peq.lhs))
+            rewrite = PassiveRewrite(from, to)
+            head = _lpo_head(from)
+            if head === nothing
+                push!(wildcard, rewrite)
+            else
+                push!(get!(Vector{PassiveRewrite}, by_head, head), rewrite)
+            end
+        end
+    end
+    PassiveEquationIndex(by_head, wildcard)
+end
+
 """Check if two normalized terms are provably equal using passive equations.
 
 Passive equations can be applied bidirectionally. We do a bounded search:
 try substituting passive equations into the terms and re-normalizing."""
-function _check_passive(rules::Vector{RewriteRule}, passive::Vector{Equation},
-                        t1::CQLTerm, t2::CQLTerm; max_depth::Int=3)::Bool
+function _check_passive(rule_idx::RuleIndex, passive_idx::PassiveEquationIndex,
+                        t1::CQLTerm, t2::CQLTerm; max_depth::Int=3,
+                        seen::Set{Tuple{CQLTerm,CQLTerm,Int}}=Set{Tuple{CQLTerm,CQLTerm,Int}}())::Bool
     t1 == t2 && return true
     max_depth <= 0 && return false
+    state = (t1, t2, max_depth)
+    state in seen && return false
+    push!(seen, state)
 
     # Try each passive equation as a rewrite in both directions, on both sides
     for (s, t) in ((t1, t2), (t2, t1))
-        for peq in passive
-            for (from, to) in [(peq.lhs, peq.rhs), (peq.rhs, peq.lhs)]
-                for new_s in _apply_eq_at_all_positions(from, to, s)
-                    new_s_nf = normalize(rules, new_s)
-                    if new_s_nf == t
-                        return true
-                    end
-                    if max_depth > 1 && _check_passive(rules, passive, new_s_nf, t; max_depth=max_depth-1)
-                        return true
-                    end
+        head = _lpo_head(s)
+        rewrites = head === nothing ? passive_idx.wildcard :
+                   vcat(get(passive_idx.by_head, head, PassiveRewrite[]), passive_idx.wildcard)
+        for rewrite in rewrites
+            for new_s in _apply_eq_at_all_positions(rewrite.from, rewrite.to, s)
+                new_s_nf = normalize_innermost(rule_idx, new_s)
+                if new_s_nf == t
+                    return true
+                end
+                if max_depth > 1 && _check_passive(rule_idx, passive_idx, new_s_nf, t;
+                                                   max_depth=max_depth-1, seen=seen)
+                    return true
                 end
             end
         end
@@ -925,7 +925,7 @@ end
 # Prover function
 # ============================================================================
 
-# Global cache for completed rule sets to avoid re-running KB completion
+# Global cache for converged rule sets to avoid re-running KB completion
 # when the same equations appear across typeside/schema/instance stages.
 const _KB_CACHE = Dict{UInt64, Tuple{Vector{RewriteRule}, Vector{Equation}, Bool}}()
 const _KB_CACHE_LOCK = ReentrantLock()
@@ -1073,10 +1073,11 @@ function kb_completion_prover(col::Collage, opts::CQLOptions)
                 last_err = nothing
                 complete = converged
                 have_result = true
-                # Cache the result
-                cache_key = _kb_cache_key(eqs, prec)
-                lock(_KB_CACHE_LOCK) do
-                    _KB_CACHE[cache_key] = (rules, passive, converged)
+                if converged
+                    cache_key = _kb_cache_key(eqs, prec)
+                    lock(_KB_CACHE_LOCK) do
+                        _KB_CACHE[cache_key] = (rules, passive, converged)
+                    end
                 end
                 # Save precedence hint for future calls with overlapping symbols
                 if !has_custom_prec && converged && idx <= length(ra_flags)
@@ -1097,6 +1098,7 @@ function kb_completion_prover(col::Collage, opts::CQLOptions)
 
     # Build indexed rule set for efficient normalization during proving
     rule_idx = RuleIndex(rules)
+    passive_idx = PassiveEquationIndex(passive)
 
     function prover(ctx::Ctx, eq::Equation)::Bool
         l = replace_repeatedly(replacements, eq.lhs)
@@ -1105,7 +1107,7 @@ function kb_completion_prover(col::Collage, opts::CQLOptions)
         rn = normalize_innermost(rule_idx, r)
         ln == rn && return true
         # Unfailing: try passive equations bidirectionally
-        if !isempty(passive) && _check_passive(rules, passive, ln, rn)
+        if !isempty(passive) && _check_passive(rule_idx, passive_idx, ln, rn)
             return true
         end
         # With an incomplete rule set, distinct normal forms are not evidence

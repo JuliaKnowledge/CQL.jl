@@ -138,4 +138,65 @@ end
     @test combined.atts[:age] == (:S1_P, :Str)
 end
 
+@testset "Ambiguous observation equations require an explicit entity annotation" begin
+    prog = """
+    typeside Ty = literal {
+        types Str
+    }
+
+    schema S1 = literal : Ty {
+        entities A
+    }
+
+    schema S2 = literal : Ty {
+        entities B
+    }
+
+    schema_colimit Col = coproduct S1 + S2 : Ty {
+        observation_equations
+            forall x. x = x
+    }
+    """
+
+    err = try
+        CQL.run_program(prog)
+        nothing
+    catch e
+        e
+    end
+    @test err isa CQLException
+    @test occursin("annotate the variable", err.msg)
+end
+
+@testset "Modified pseudo-colimits retain entity isomorphism metadata" begin
+    env = cql"""
+    typeside Ty = literal {
+        types Str
+    }
+
+    schema S1 = literal : Ty {
+        entities A
+    }
+
+    schema S2 = literal : Ty {
+        entities A
+    }
+
+    schema_colimit Base = pseudo_quotient S1 + S2 : Ty {
+        entity_isomorphisms
+            iso : S1.A -> S2.A
+    }
+
+    schema_colimit Renamed = modify Base {
+        rename entities
+            S1_A -> LeftA
+    }
+
+    mapping P = getPseudo Renamed
+    """
+
+    @test length(env.P.src.ens) == 2
+    @test length(env.P.dst.ens) == 1
+end
+
 end

@@ -296,6 +296,8 @@ function _resolve_dotted_entity(dotted::String, colimit::SchemaColimitResult)::U
     parts = split(dotted, ".")
     if length(parts) == 2
         prefixed = Symbol(parts[1], "_", parts[2])
+        renamed = get(colimit.entity_canonical, prefixed, prefixed)
+        renamed in colimit.schema.ens && return renamed
         prefixed in colimit.schema.ens && return prefixed
     end
     nothing
@@ -461,4 +463,3 @@ function _eval_pivot_inner(alg::Algebra, t::CQLTerm, base_x)
         return nothing
     end
 end
-

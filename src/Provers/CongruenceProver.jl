@@ -73,6 +73,9 @@ struct CCState
     use_list::Dict{Int, Vector{Int}}
     # Symbol index: maps each symbol to term ids with that symbol (for fast congruence lookup)
     sym_index::Dict{Symbol, Vector{Int}}
+    # Signature buckets keyed by current argument congruence classes
+    congruence_buckets::Dict{Symbol, Dict{UInt64, Vector{Int}}}
+    dirty_symbols::Set{Symbol}
 end
 
 function CCState()
@@ -84,14 +87,46 @@ function CCState()
         Dict{Int, Tuple{Symbol, Vector{Int}}}(),
         Dict{Int, Vector{Int}}(),
         Dict{Symbol, Vector{Int}}(),
+        Dict{Symbol, Dict{UInt64, Vector{Int}}}(),
+        Set{Symbol}(),
     )
+end
+
+function _congruence_key(cc::CCState, sym::Symbol, arg_ids::Vector{Int})::UInt64
+    h = UInt64(0x51a3e9d7)
+    h = hash(sym, h)
+    h = hash(length(arg_ids), h)
+    for arg_id in arg_ids
+        h = hash(uf_find!(cc.uf, arg_id), h)
+    end
+    h
+end
+
+function _rebuild_congruence_bucket!(cc::CCState, sym::Symbol)
+    buckets = Dict{UInt64, Vector{Int}}()
+    for id in get(cc.sym_index, sym, Int[])
+        haskey(cc.sig, id) || continue
+        key = _congruence_key(cc, sym, cc.sig[id][2])
+        push!(get!(Vector{Int}, buckets, key), id)
+    end
+    cc.congruence_buckets[sym] = buckets
+    delete!(cc.dirty_symbols, sym)
+end
+
+function _mark_symbol_dirty!(cc::CCState, id::Int)
+    haskey(cc.sig, id) || return
+    push!(cc.dirty_symbols, cc.sig[id][1])
 end
 
 """Find an existing interned term that is congruent with the given signature."""
 function find_congruent(cc::CCState, sym::Symbol, arg_ids::Vector{Int})::Union{Int,Nothing}
     ids = get(cc.sym_index, sym, nothing)
     ids === nothing && return nothing
-    for other_id in ids
+    if sym in cc.dirty_symbols || !haskey(cc.congruence_buckets, sym)
+        _rebuild_congruence_bucket!(cc, sym)
+    end
+    key = _congruence_key(cc, sym, arg_ids)
+    for other_id in get(cc.congruence_buckets[sym], key, Int[])
         other_args = cc.sig[other_id][2]
         length(other_args) == length(arg_ids) || continue
         match = true
@@ -126,9 +161,11 @@ function intern!(cc::CCState, t::CQLTerm)::Int
     elseif t isa CQLGen
         cc.sig[id] = (t.gen, Int[])
         push!(get!(Vector{Int}, cc.sym_index, t.gen), id)
+        _mark_symbol_dirty!(cc, id)
     elseif t isa CQLSk
         cc.sig[id] = (t.sk, Int[])
         push!(get!(Vector{Int}, cc.sym_index, t.sk), id)
+        _mark_symbol_dirty!(cc, id)
     elseif t isa CQLSym
         arg_ids = Int[intern!(cc, a) for a in t.args]
         cong = find_congruent(cc, t.sym, arg_ids)
@@ -137,6 +174,7 @@ function intern!(cc::CCState, t::CQLTerm)::Int
         for aid in arg_ids
             push!(get!(Vector{Int}, cc.use_list, aid), id)
         end
+        _mark_symbol_dirty!(cc, id)
         if cong !== nothing
             cc_merge!(cc, id, cong)
         end
@@ -147,6 +185,7 @@ function intern!(cc::CCState, t::CQLTerm)::Int
         cc.sig[id] = (t.fk, arg_ids)
         push!(get!(Vector{Int}, cc.sym_index, t.fk), id)
         push!(get!(Vector{Int}, cc.use_list, aid), id)
+        _mark_symbol_dirty!(cc, id)
         if cong !== nothing
             cc_merge!(cc, id, cong)
         end
@@ -157,6 +196,7 @@ function intern!(cc::CCState, t::CQLTerm)::Int
         cc.sig[id] = (t.att, arg_ids)
         push!(get!(Vector{Int}, cc.sym_index, t.att), id)
         push!(get!(Vector{Int}, cc.use_list, aid), id)
+        _mark_symbol_dirty!(cc, id)
         if cong !== nothing
             cc_merge!(cc, id, cong)
         end
@@ -193,6 +233,13 @@ function cc_merge!(cc::CCState, a::Int, b::Int)
     end
 
     uf_union!(cc.uf, ra, rb)
+
+    for pred in preds_a
+        _mark_symbol_dirty!(cc, pred)
+    end
+    for pred in preds_b
+        _mark_symbol_dirty!(cc, pred)
+    end
 
     # Check for new congruences
     for pa in preds_a

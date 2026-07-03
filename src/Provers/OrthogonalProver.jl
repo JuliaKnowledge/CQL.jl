@@ -200,6 +200,36 @@ function apply_subst(t::CQLTerm, subst::Dict{Symbol, CQLTerm})::CQLTerm
     end
 end
 
+"""Apply a substitution to a term, fully chasing variable-to-variable bindings."""
+function apply_subst_fully(t::CQLTerm, subst::Dict{Symbol, CQLTerm})::CQLTerm
+    if t isa CQLVar
+        t2 = get(subst, t.name, t)
+        return t2 === t ? t : apply_subst_fully(t2, subst)
+    elseif t isa CQLSym
+        changed = false
+        new_args = t.args
+        for (i, a) in enumerate(t.args)
+            na = apply_subst_fully(a, subst)
+            if na !== a
+                if !changed
+                    new_args = copy(t.args)
+                    changed = true
+                end
+                new_args[i] = na
+            end
+        end
+        changed ? CQLSym(t.sym, new_args) : t
+    elseif t isa CQLFk
+        na = apply_subst_fully(t.arg, subst)
+        na === t.arg ? t : CQLFk(t.fk, na)
+    elseif t isa CQLAtt
+        na = apply_subst_fully(t.arg, subst)
+        na === t.arg ? t : CQLAtt(t.att, na)
+    else
+        t
+    end
+end
+
 """Try to rewrite a term at the top level using a list of rules.
 Returns the rewritten term, or nothing if no rule applies."""
 function rewrite_at_root(rules::Vector{RewriteRule}, t::CQLTerm)::Union{Nothing, CQLTerm}

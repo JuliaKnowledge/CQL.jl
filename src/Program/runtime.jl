@@ -81,6 +81,8 @@ function eval_schema_colimit_exp(env::Env, e)::SchemaColimitResult
     end
     if e isa SchemaColimitModify
         haskey(env.colimits, e.base_name) || throw(CQLException("Undefined schema_colimit: $(e.base_name)"))
+        isempty(e.options) || throw(CQLException(
+            "modify schema_colimit options are not supported: $(join(["$k=$v" for (k, v) in e.options], ", "))"))
         base = env.colimits[e.base_name]
         # If all rename/remove lists are empty, this is a 'simplify' operation
         if isempty(e.rename_ens) && isempty(e.rename_fks) && isempty(e.rename_atts) &&
@@ -757,4 +759,3 @@ function run_program(source::String)::Env
 
     env
 end
-

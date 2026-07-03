@@ -242,7 +242,9 @@ function eval_sigma_instance(m::CQLMapping, inst::CQLInstance, opts::CQLOptions)
     prover = create_prover(col, opts)
     dp_fn = eq -> prover(Ctx(), eq)
 
-    initial_instance(new_pres, dp_fn, m.dst)
+    initial_instance(new_pres, dp_fn, m.dst;
+                     timeout_seconds=get_int(opts, TIMEOUT),
+                     require_consistency=get_bool(opts, REQUIRE_CONSISTENCY))
 end
 
 """Build a sigma presentation by remapping generators and equations."""

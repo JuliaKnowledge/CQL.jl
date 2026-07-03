@@ -1009,9 +1009,9 @@ function _trans_inst_term(sch, gen_names, sk_names, raw::RawTerm;
             qname = resolve_fk(sch, s, en)
             return CQLFk(qname, inner)
         end
-        # Fallback: try first candidate
         candidates = fk_candidates(sch, s)
-        !isempty(candidates) && return CQLFk(candidates[1], inner)
+        qname = _resolve_unique_instance_name("foreign key", s, candidates)
+        qname !== nothing && return CQLFk(qname, inner)
         throw(CQLException("Cannot resolve FK: $(raw.head)"))
     elseif length(raw.args) == 1 && has_att(sch, s)
         inner = _trans_inst_path(sch, gen_names, raw.args[1]; gens_dict=gens_dict)
@@ -1021,7 +1021,8 @@ function _trans_inst_term(sch, gen_names, sk_names, raw::RawTerm;
             return CQLAtt(qname, inner)
         end
         candidates = att_candidates(sch, s)
-        !isempty(candidates) && return CQLAtt(candidates[1], inner)
+        qname = _resolve_unique_instance_name("attribute", s, candidates)
+        qname !== nothing && return CQLAtt(qname, inner)
         throw(CQLException("Cannot resolve attribute: $(raw.head)"))
     elseif haskey(sch.typeside.syms, s)
         return CQLSym(s, CQLTerm[_trans_inst_term(sch, gen_names, sk_names, a; gens_dict=gens_dict) for a in raw.args])
@@ -1045,7 +1046,8 @@ function _trans_inst_path(sch, gen_names, raw::RawTerm;
             return CQLFk(qname, inner)
         end
         candidates = fk_candidates(sch, s)
-        !isempty(candidates) && return CQLFk(candidates[1], inner)
+        qname = _resolve_unique_instance_name("foreign key", s, candidates)
+        qname !== nothing && return CQLFk(qname, inner)
         throw(CQLException("Cannot type path: $(raw.head)"))
     else
         throw(CQLException("Cannot type path: $(raw.head)"))
@@ -1065,6 +1067,15 @@ function _entity_of_inst_term(sch, gens_dict, t::CQLTerm)::Union{Symbol, Nothing
     else
         return nothing
     end
+end
+
+function _resolve_unique_instance_name(kind::String, name::Symbol,
+                                       candidates::Vector{Symbol})::Union{Symbol,Nothing}
+    isempty(candidates) && return nothing
+    length(candidates) == 1 && return only(candidates)
+    throw(CQLException(
+        "Ambiguous $kind name $name in instance equation: candidates " *
+        "$(join(sort!(string.(copy(candidates))), ", ")); qualify it with the source entity"))
 end
 
 # ============================================================================
@@ -1125,7 +1136,8 @@ function _infer_raw_type(sch, gens, sks, raw::RawTerm)::Union{Symbol, Nothing}
             return sch.atts[s][2]
         elseif has_att(sch, s)
             candidates = att_candidates(sch, s)
-            !isempty(candidates) && return sch.atts[candidates[1]][2]
+            qname = _resolve_unique_instance_name("attribute", s, candidates)
+            qname !== nothing && return sch.atts[qname][2]
         end
         # FK → returns an entity (not useful for type inference)
     end

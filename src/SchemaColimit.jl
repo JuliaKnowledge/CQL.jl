@@ -85,7 +85,12 @@ struct SchemaColimitModify
     rename_atts::Vector{Tuple{String,String}}
     remove_fks::Vector{Tuple{String,String}}
     remove_atts::Vector{Tuple{String,String}}
+    options::Vector{Tuple{String,String}}
 end
+
+SchemaColimitModify(base_name, rename_ens, rename_fks, rename_atts, remove_fks, remove_atts) =
+    SchemaColimitModify(base_name, rename_ens, rename_fks, rename_atts, remove_fks, remove_atts,
+                        Tuple{String,String}[])
 
 struct SchemaGetSchema <: SchemaExp
     colimit_name::String
@@ -595,8 +600,15 @@ function _infer_obs_eq_entity(raw::RawTerm, ens, fks, atts)::Symbol
         # Recurse into argument
         return _infer_obs_eq_entity(raw.args[1], ens, fks, atts)
     end
-    # Default: first entity
-    first(ens)
+    if length(ens) == 1
+        return first(ens)
+    elseif isempty(ens)
+        throw(CQLException(
+            "Cannot infer an entity for observation equation term $raw: the colimit has no entities"))
+    end
+    throw(CQLException(
+        "Cannot infer an entity for observation equation term $raw: candidates are " *
+        "$(join(sort!(string.(collect(ens))), ", ")); annotate the variable with ': Schema.Entity'"))
 end
 
 """Evaluate a modify colimit expression: apply rename/remove to a base colimit."""
@@ -880,7 +892,12 @@ function eval_modify_colimit(base::SchemaColimitResult,
     for (k, v) in base.entity_canonical
         new_canonical[k] = get(en_rename, v, v)
     end
-    SchemaColimitResult(new_schema, new_mappings, base.names, new_canonical)
+    iso_renames = Dict{String,String}(old => new for (old, new) in rename_fks)
+    new_entity_isos = Tuple{String,String,String}[
+        (get(iso_renames, iso_name, iso_name), src_dotted, tgt_dotted)
+        for (iso_name, src_dotted, tgt_dotted) in base.entity_isos
+    ]
+    SchemaColimitResult(new_schema, new_mappings, base.names, new_canonical, new_entity_isos)
 end
 
 """Rename terms in equations based on rename maps."""

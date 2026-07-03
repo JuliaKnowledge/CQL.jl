@@ -276,4 +276,36 @@ using CQL
         @test rq.atts[:pa1] == CQLAtt(:xa, CQLVar(var_for["x"]))
         @test rq.atts[:pa2] == CQLAtt(:xa, CQLVar(var_for["y"]))
     end
+
+    @testset "sigma threads require_consistency through initial_instance" begin
+        inconsistent = """
+        typeside Ty = literal {
+            types Str
+            constants Alice Bob : Str
+        }
+        schema S = literal : Ty {
+            entities E
+            attributes name : E -> Str
+        }
+        instance I = literal : S {
+            generators e1 e2 : E
+            equations
+                name(e1) = Alice
+                name(e2) = Bob
+                e1 = e2
+            options
+                require_consistency = false
+        }
+        """
+
+        env4 = CQL.run_program(inconsistent)
+        ident = CQL.identity_mapping(env4.S)
+
+        relaxed = default_options()
+        relaxed.bool_ops[CQL.REQUIRE_CONSISTENCY] = false
+        sigma_relaxed = CQL.eval_sigma_instance(ident, env4.I, relaxed)
+        @test length(carrier(sigma_relaxed.algebra, :E)) == 1
+
+        @test_throws CQLException CQL.eval_sigma_instance(ident, env4.I, default_options())
+    end
 end
